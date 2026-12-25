@@ -7,7 +7,7 @@ import type { Content } from '@google/genai';
 import { runMorningBriefing } from './briefing';
 import { parseAllowedUserIds } from './config';
 import { KairosDb } from './db';
-import { buildCalendarEventResource } from './google';
+import { buildCalendarEventResource, extractOAuthCode } from './google';
 import { ResilientLlmClient, ScriptedFakeLlmClient } from './llm';
 import { runAgentTurn } from './runtime';
 import { isAuthorizedTelegramUser, safeVaultPath, validateExternalUrl } from './security';
@@ -423,4 +423,19 @@ test('Golden 7: Morning Briefing falls back deterministically when all LLM model
     db.close();
     cleanup();
   }
+});
+
+test('Google OAuth: extractOAuthCode parses callback URLs, query fragments, raw codes, and errors', () => {
+  assert.equal(
+    extractOAuthCode(
+      'http://localhost:3000/oauth2callback?code=4%2F0AeanS0_example&scope=https://www.googleapis.com/auth/calendar'
+    ),
+    '4/0AeanS0_example'
+  );
+  assert.equal(extractOAuthCode('code=4%2F0Abc&scope=xyz'), '4/0Abc');
+  assert.equal(extractOAuthCode('4/0AeanS0_raw'), '4/0AeanS0_raw');
+  assert.throws(
+    () => extractOAuthCode('http://localhost:3000/oauth2callback?error=access_denied'),
+    /access_denied/
+  );
 });

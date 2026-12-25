@@ -93,10 +93,43 @@ export function buildCalendarEventResource(input: CalendarEventInput): {
   };
 }
 
+export const DEFAULT_GOOGLE_REDIRECT_URI = 'http://localhost:3000/oauth2callback';
+
+export function extractOAuthCode(rawInput: string): string {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new Error('Authorization code or callback URL cannot be empty.');
+  }
+
+  let params: URLSearchParams | null = null;
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    const parsed = new URL(trimmed);
+    params = parsed.searchParams;
+  } else if (trimmed.includes('code=') || trimmed.includes('error=')) {
+    const query = trimmed.startsWith('?') ? trimmed.slice(1) : trimmed;
+    params = new URLSearchParams(query);
+  }
+
+  if (params) {
+    const oauthError = params.get('error');
+    if (oauthError) {
+      throw new Error(`Google OAuth returned error: ${oauthError}`);
+    }
+    const code = params.get('code')?.trim();
+    if (!code) {
+      throw new Error('Callback URL or query string did not contain a "code" parameter.');
+    }
+    return code;
+  }
+
+  return trimmed;
+}
+
 function getOAuth2Client() {
   const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
   const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
   const GOOGLE_REFRESH_TOKEN = process.env.GOOGLE_REFRESH_TOKEN;
+  const REDIRECT_URI = process.env.GOOGLE_REDIRECT_URI || DEFAULT_GOOGLE_REDIRECT_URI;
 
   if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET || !GOOGLE_REFRESH_TOKEN) {
     return null;
@@ -105,7 +138,7 @@ function getOAuth2Client() {
   const oauth2Client = new google.auth.OAuth2(
     GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET,
-    'urn:ietf:wg:oauth:2.0:oob'
+    REDIRECT_URI
   );
   oauth2Client.setCredentials({ refresh_token: GOOGLE_REFRESH_TOKEN });
   return oauth2Client;

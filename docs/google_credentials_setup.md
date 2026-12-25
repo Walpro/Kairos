@@ -34,12 +34,10 @@ Google requires you to define how your app will appear to users logging in. Sinc
 6. Click **Save and Continue**.
 7. **Scopes**: Scroll to the bottom and click **Save and Continue**. (The agent will request the required scopes manually).
 8. **Test users** (CRITICAL):
-   - Since this app will not be verified by Google, it will remain in "Testing" mode.
+   - Since this app will not be verified by Google, you can either keep it in **Testing** mode or **Publish** it.
    > [!WARNING]
-   > If you do not add your email here, you will get an **Error 403: access_denied** stating "The app is currently being tested, and can only be accessed by developer-approved testers" when you try to log in.
-   - Click **+ Add Users**.
-   - Type in **your exact Google email address** and click **Add**.
-   - Click **Save and Continue**.
+   > **Avoiding weekly `invalid_grant` expirations:** Google automatically expires refresh tokens after **7 days** for apps left in **Testing** status. To keep your personal token valid long-term, open **OAuth consent screen** (or **Audience**) and click **Publish App** ("In production"). You do **not** need Google app verification for personal use—just click *Advanced → Go to Kairos (unsafe)* once during sign-in.
+   - If you keep the app in **Testing** mode, add **your exact Google email address** under **+ Add Users** or you will hit `Error 403: access_denied`.
 9. Review the summary and click **Back to Dashboard**.
 
 ## Step 4: Create the OAuth Client ID
@@ -69,28 +67,28 @@ To avoid installing Node.js on your host machine or dealing with Google OAuth Pl
 3. Open a terminal and navigate to your `kairos` directory.
 4. Run the helper script inside your running Docker container:
    ```bash
-   docker compose exec -it kairos-agent npx ts-node src/getGoogleToken.ts
+   docker compose exec -it kairos-agent npm run auth:google
    ```
-5. The terminal will output a Google login URL. Click or copy-paste that URL into your web browser.
-6. Log in with the Google Account you added to the "Test users" list.
-   - You may see a warning screen saying "Google hasn’t verified this app". Click **Advanced**, then click **Go to Kairos (unsafe)**.
+   *(Tip: pass `-- --print-url` to just print the URL, or `-- --code "<redirected-url>"` to exchange non-interactively.)*
+5. The terminal will output a Google login URL using the loopback redirect URI `http://localhost:3000/oauth2callback` (Google blocked the legacy `urn:ietf:wg:oauth:2.0:oob` flow). Open that URL in your browser.
+6. Log in with your Google Account.
+   - If you see "Google hasn't verified this app", click **Advanced**, then click **Go to Kairos (unsafe)**.
    - Click **Allow** to grant Kairos read/write Calendar access.
    > [!TIP]
    > **Why full read/write scope?** By default, security best practice (Least Privilege) dictates only using the `calendar.readonly` scope. However, since we want Kairos to act as a true autonomous assistant and *create/schedule* events for us, we provide it with the full read/write scope (`auth/calendar`).
-7. Google will redirect you to a localhost URL that will likely fail to load (e.g. `http://127.0.0.1:3000/oauth2callback?code=...`).
-8. Copy the entire URL from your browser's address bar, paste it back into your terminal prompt, and press **Enter**.
+7. Google will redirect you to a localhost URL that will fail to load (e.g. `http://localhost:3000/oauth2callback?code=...&scope=...`).
+8. Copy the **entire URL** from your browser's address bar (or just the `code=` value), paste it back into your terminal prompt, and press **Enter**. The script extracts the code automatically and verifies access against your primary calendar.
 
-## Step 6: Finalize .env Configuration
+## Step 6: Finalize .env Configuration & Reload Container
 
-If successful, the terminal will print your **Refresh Token**. 
+If successful, the terminal will print your `GOOGLE_REFRESH_TOKEN=...` line.
 
-1. Copy the Refresh Token.
-2. Paste it into your `.env` file:
-   ```env
-   GOOGLE_REFRESH_TOKEN=your_refresh_token_here
+1. Update `GOOGLE_REFRESH_TOKEN` in your `.env` file.
+2. **Recreate** the container so Docker reloads `.env` *(note: `docker compose restart` does **not** reload `.env` changes!)*:
+   ```bash
+   docker compose up -d kairos-agent
    ```
-
-You are done! The Kairos agent can now autonomously read and write to your Google Calendar. You can test the agent and verify calendar configuration by running:
-```bash
-docker compose exec kairos-agent npm test
-```
+3. You can verify the agent and test suite by running:
+   ```bash
+   docker compose exec kairos-agent npm test
+   ```
