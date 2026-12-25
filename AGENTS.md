@@ -18,7 +18,8 @@
   - `tools/` — Tool registry (`index.ts`) and domain tool modules (`vaultTools.ts`, `stateTools.ts`, `calendarTools.ts`, `webTools.ts`).
   - `runtime.ts` — Shared agent turn loop (`runAgentTurn`), `core` tool-profile execution guard, `stripSpoofedReceipts`, `action_ledger` recording, and deterministic receipt footer.
   - `briefing.ts` — Deterministic context gathering (provider-aware calendar + backup scope badge), LLM synthesis, and outage-proof fallback briefing.
-  - `dropzone.ts` — Zero-tool (`functionDeclarations: []`) untrusted PDF/photo/voice/forward extraction, strict proposal sanitization, proposal card formatting, and atomic 1-tap `pending_actions` commit with disk snapshot rollback.
+  - `dropzone.ts` — Zero-tool (`functionDeclarations: []`) untrusted PDF/photo/voice/forward/email extraction, strict proposal sanitization, proposal card formatting, and atomic 1-tap `pending_actions` commit with disk snapshot rollback.
+  - `imap.ts` — Read-only Forward-to-Kairos `IMAP` dropbox (`imapflow` with `{ readOnly: true }`, zero `SMTP`, RFC 3501 `UID`/`UIDVALIDITY` watermark + atomic DB commit, bounded MIME/HTML parser, TLS policy, secret scrubbing, and undelivered retry).
   - `userProfile.ts` — Portable `vault/USER.md` reader, 1-tap proposal sanitization, section-aware Markdown insertion, and atomic `up:` commit/rollback.
   - `mcp.ts` — Authenticated local/Tailscale-only JSON-RPC MCP server (`/mcp`, min 16-char Bearer token, timing-safe auth, Host/Origin defense, `surface='mcp'` audit logging, read-only calendar, zero web-fetch tools).
   - `bot.ts` — Extracted Telegraf factory (`createKairosBot`) supporting offline `callApiOverride` and `downloadFileOverride` Digital-Twin testing via `bot.handleUpdate`, plus Dropzone handlers, `USER.md` approvals, and telemetry in `/status`.

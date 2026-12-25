@@ -500,7 +500,8 @@ export function formatDropzoneProposalCard(
   sourceKind: string,
   proposal: DropzoneProposal,
   timezone: string,
-  fallbackNotice?: string
+  fallbackNotice?: string,
+  now: Date = new Date()
 ): string {
   const badge = SOURCE_BADGES[sourceKind as DropzoneSourceKind] || '📥 Dropzone';
   const lines: string[] = [`${badge} Proposal #${pendingId}`, `*${proposal.title}*`];
@@ -523,7 +524,7 @@ export function formatDropzoneProposalCard(
   for (const rem of proposal.reminders) {
     const dt = new Date(rem.triggerAtIso);
     const label = Number.isFinite(dt.getTime())
-      ? dt.getTime() <= Date.now()
+      ? dt.getTime() <= now.getTime()
         ? `${formatLocalDateTime(dt, timezone)} — fires in ~1 min`
         : formatLocalDateTime(dt, timezone)
       : rem.triggerAtIso;

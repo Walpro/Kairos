@@ -9,6 +9,7 @@ import {
   extractDropzoneProposal,
   formatDropzoneProposalCard,
   formatDropzoneTelemetryLine,
+  normalizeDropzoneProposal,
   parseDropzoneCallbackData,
   resolveDropzoneMimeType,
   type DropzoneExtractInput,
@@ -52,6 +53,7 @@ export interface CreateKairosBotDeps {
   calendarProvider: CalendarProvider;
   modelChainLabel: string;
   mcpStatusLabel?: string;
+  getImapStatusLabel?: () => string;
   startedAtMs?: number;
   nowFn?: () => Date;
   callApiOverride?: TelegramCallApiFn;
@@ -62,6 +64,7 @@ export interface KairosBotHandle {
   bot: Telegraf;
   deliverMorningBriefingToChat: (targetChatId: string) => Promise<void>;
   deliverUserProfileProposalToChat: (row: PendingActionRow) => Promise<void>;
+  deliverDropzoneProposalToChat: (row: PendingActionRow, fallbackNotice?: string) => Promise<void>;
 }
 
 export function splitTelegramMessage(text: string, maxLen: number = 4000): string[] {
@@ -238,6 +241,47 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     }
   }
 
+  async function deliverDropzoneProposalToChat(
+    row: PendingActionRow,
+    fallbackNotice?: string
+  ): Promise<void> {
+    const now = nowFn();
+    const raw = JSON.parse(row.payload_json);
+    const proposal = normalizeDropzoneProposal(raw, {
+      vaultDir: deps.vaultDir,
+      now,
+      skipPastWindowFilter: true,
+    });
+    const cardText = formatDropzoneProposalCard(
+      row.id,
+      row.source_kind,
+      proposal,
+      deps.timezone,
+      fallbackNotice,
+      now
+    );
+    const keyboard = Markup.inlineKeyboard([
+      [
+        Markup.button.callback('✅ Save All', buildDropzoneCallbackData('all', row.id)),
+        Markup.button.callback('📥 Inbox Only', buildDropzoneCallbackData('inbox', row.id)),
+        Markup.button.callback('🗑 Ignore', buildDropzoneCallbackData('ignore', row.id)),
+      ],
+    ]);
+    const chunks = splitTelegramMessage(cardText);
+    let lastMsg: any;
+    for (let i = 0; i < chunks.length; i++) {
+      const isLast = i === chunks.length - 1;
+      lastMsg = await bot.telegram.sendMessage(
+        row.chat_id,
+        chunks[i],
+        isLast ? keyboard : undefined
+      );
+    }
+    if (lastMsg?.message_id) {
+      deps.db.setPendingActionTelegramMessageId(row.id, lastMsg.message_id);
+    }
+  }
+
   async function deliverUserProfileProposalToChat(row: PendingActionRow): Promise<void> {
     const raw = JSON.parse(row.payload_json);
     const proposal = sanitizeUserFactProposal(raw?.fact, raw?.section);
@@ -322,7 +366,8 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
       input.sourceKind,
       proposal,
       deps.timezone,
-      fallbackNotice
+      fallbackNotice,
+      now
     );
     const keyboard = Markup.inlineKeyboard([
       [
@@ -407,6 +452,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
         `• Models: ${deps.modelChainLabel}`,
         `• Calendar (${calStatus.backend}): ${deps.calendarProvider.formatStatusLine(calStatus)}`,
         ...(deps.mcpStatusLabel ? [`• MCP server: ${deps.mcpStatusLabel}`] : []),
+        ...(deps.getImapStatusLabel ? [`• Email dropbox (IMAP): ${deps.getImapStatusLabel()}`] : []),
         `• Open Inbox items: ${openInboxCount}`,
         `• Pending reminders: ${pendingReminders}`,
         `• Pending briefing agenda: ${pendingAgenda}`,
@@ -811,5 +857,10 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     }
   });
 
-  return { bot, deliverMorningBriefingToChat, deliverUserProfileProposalToChat };
+  return {
+    bot,
+    deliverMorningBriefingToChat,
+    deliverUserProfileProposalToChat,
+    deliverDropzoneProposalToChat,
+  };
 }

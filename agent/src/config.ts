@@ -1,6 +1,7 @@
 import * as dotenv from 'dotenv';
 import * as fs from 'fs';
 import * as path from 'path';
+import { parseImapConfig, type ImapConfig } from './imap';
 import {
   filterRunnableLlmChain,
   formatLlmChainLabel,
@@ -46,6 +47,7 @@ export interface AppConfig {
   mcpAuthToken?: string;
   calendarBackend: CalendarBackendKind;
   icsUrls: string[];
+  imap: ImapConfig;
   braveSearchApiKey?: string;
 }
 
@@ -125,6 +127,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     mcpAuthToken: env.MCP_AUTH_TOKEN?.trim() || undefined,
     calendarBackend: parseCalendarBackend(env.CALENDAR_BACKEND, env),
     icsUrls: parseIcsUrls(env.ICS_URLS),
+    imap: parseImapConfig(env),
     braveSearchApiKey: env.BRAVE_SEARCH_API_KEY?.trim() || undefined,
   };
 }

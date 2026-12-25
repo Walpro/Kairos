@@ -4,6 +4,7 @@ import * as cron from 'node-cron';
 import { createKairosBot } from './bot';
 import { loadConfig } from './config';
 import { KairosDb, type PendingActionRow } from './db';
+import { ImapDropzonePoller, scrubImapSecrets } from './imap';
 import { createMultiModelLlmClient } from './llm';
 import { createKairosMcpServer, isMcpTokenConfigured } from './mcp';
 import { createCalendarProvider } from './providers/calendar';
@@ -75,8 +76,35 @@ const mcpStatusLabel = mcpEnabled
 
 const modelChainLabel = config.modelChainLabel;
 let deliverUserProfileProposalFn: ((row: PendingActionRow) => Promise<void>) | undefined;
+let deliverDropzoneProposalFn:
+  | ((row: PendingActionRow, fallbackNotice?: string) => Promise<void>)
+  | undefined;
 
-const { bot, deliverMorningBriefingToChat, deliverUserProfileProposalToChat } = createKairosBot({
+if (config.imap.misconfiguredReason) {
+  console.warn(
+    `[IMAP] Misconfigured and disabled: ${scrubImapSecrets(config.imap.misconfiguredReason, [config.imap.password])}`
+  );
+}
+
+const imapPoller = new ImapDropzonePoller({
+  config: config.imap,
+  db,
+  llm,
+  vaultDir: config.vaultDir,
+  timezone: config.timezone,
+  onCardReady: async (row, fallbackNotice) => {
+    if (deliverDropzoneProposalFn) {
+      await deliverDropzoneProposalFn(row, fallbackNotice);
+    }
+  },
+});
+
+const {
+  bot,
+  deliverMorningBriefingToChat,
+  deliverUserProfileProposalToChat,
+  deliverDropzoneProposalToChat,
+} = createKairosBot({
   botToken: config.telegramBotToken,
   allowedTelegramUserIds: config.allowedTelegramUserIds,
   vaultDir: config.vaultDir,
@@ -87,8 +115,10 @@ const { bot, deliverMorningBriefingToChat, deliverUserProfileProposalToChat } = 
   calendarProvider,
   modelChainLabel,
   mcpStatusLabel,
+  getImapStatusLabel: () => imapPoller.getStatusLine(),
 });
 deliverUserProfileProposalFn = deliverUserProfileProposalToChat;
+deliverDropzoneProposalFn = deliverDropzoneProposalToChat;
 
 // Morning Briefing Cron (07:00 local time)
 cron.schedule(
@@ -175,12 +205,19 @@ bot.launch().catch((err) => {
   console.error('Fatal Telegraf launch error:', err);
   process.exit(1);
 });
+if (config.imap.enabled) {
+  imapPoller.start();
+  console.log(
+    `IMAP read-only dropbox poller started (host=${config.imap.host}, port=${config.imap.port}, tls=${config.imap.tls}, mailbox=${config.imap.mailbox}, interval=${config.imap.pollIntervalSeconds}s).`
+  );
+}
 console.log(
-  `Kairos v2 agent running (models=${config.modelChainLabel}, calendar=${calendarProvider.backend}, mcp=${mcpEnabled ? 'on' : 'off'}, tz=${config.timezone}).`
+  `Kairos v2 agent running (models=${config.modelChainLabel}, calendar=${calendarProvider.backend}, imap=${config.imap.enabled ? 'on' : 'off'}, mcp=${mcpEnabled ? 'on' : 'off'}, tz=${config.timezone}).`
 );
 
 const shutdown = (signal: string) => {
   console.log(`Shutting down on ${signal}...`);
+  imapPoller.stop();
   bot.stop(signal);
   healthServer.close();
   mcpServer.close();

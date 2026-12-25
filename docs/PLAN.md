@@ -92,11 +92,11 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
 | **S3** | Telegram Dropzone & 1-tap confirm loop (`pending_actions` table, PDF/photo/voice/forward, zero-tool extraction) | 0.5 d | ✅ **DONE** |
 | **S4** | Portable context (`USER.md` 1-tap proposals) & local/Tailscale MCP Server (read/write Vault, Inbox, Reminders, `action_ledger`) | 0.5 d | ✅ **DONE** |
 | **S5** | Multi-model router (`LLM_CHAIN`, canonical history translator, per-model tool profile, `npm run eval:model`) | 0.5–1 d | ✅ **DONE** |
-| **S6** | Forward-to-Kairos read-only `IMAP` adapter (zero `SMTP`, UID watermark, reuses `S3` pipeline) | 0.5 d | ⬜ **NEXT** |
-| **S7** | Optional two-way `CalDAV` provider (`tsdav` — defer if `.ics` + reminders suffice in dogfooding) | 0.5 d | ⬜ |
+| **S6** | Forward-to-Kairos read-only `IMAP` adapter (zero `SMTP`, UID watermark, reuses `S3` pipeline) | 0.5 d | ✅ **DONE** |
+| **S7** | Optional two-way `CalDAV` provider (`tsdav` — defer if `.ics` + reminders suffice in dogfooding) | 0.5 d | ⬜ **NEXT** |
 | **S8** | 5-minute OSS onboarding (`npm run setup`, `vault.example/`, prototype cleanup, launch README) | 0.5 d | ⬜ |
 
-### Completed Slice Acceptance Criteria (`S0`–`S5`)
+### Completed Slice Acceptance Criteria (`S0`–`S6`)
 - **S0 — Hermetic Harness:**
   - *Given* an agent tries to read `.env` or write inside live `vault/`, *when* `pre_tool_guard.py` runs, *then* it emits `{"decision": "deny"}`.
   - *Given* `docker-compose.yml` contains any `0.0.0.0` or bare port mapping, *when* `verify.sh` runs, *then* it fails closed.
@@ -127,10 +127,15 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
   - *Given* `GEMINI_API_KEY` is empty while another provider in `LLM_CHAIN` (e.g. `OPENAI_API_KEY` or `ollama:`) is configured, *when* Kairos starts, *then* it boots cleanly instead of exiting on a missing Gemini key.
   - *Given* a model runs with `LLM_TOOL_PROFILE=core` or `@core`, *when* declarations are sent, *then* only the 11-tool core subset is exposed (and empty `[]` preserved for zero-tool Dropzone), hallucinated non-core calls are blocked at runtime with zero side effects/receipts, and `npm run eval:model` scores any configured model in an isolated temp/`:memory:` sandbox (`READY` 5/5, `USABLE AS FALLBACK` 4/5, `NOT RECOMMENDED` ≤3/5).
 
-### Next Slice Acceptance Criteria (`S6` — Forward-to-Kairos Read-Only `IMAP` Dropbox)
-- *Given* `IMAP_HOST`, `IMAP_USER`, and `IMAP_PASSWORD` are configured, *when* the read-only `IMAP` poller runs, *then* it fetches only new unseen messages above the persisted SQLite `UID` watermark (advancing the watermark only after safe persistence), supports TLS (`IMAP_TLS=true` default, allowing operator LAN/Tailscale hosts like Proton Bridge), and exposes zero `SMTP` send tools.
-- *Given* a forwarded email arrives (with plain text, HTML stripped safely, and/or allowed attachments like PDF/image), *when* Kairos ingests it, *then* it feeds the exact `S3` zero-tool (`functionDeclarations: []`) extractor with `<untrusted_dropzone_content source="email">` framing, persists a `pending_actions` card, and delivers `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons to the authorized primary Telegram chat.
-- *Given* `IMAP` is unconfigured or temporarily unreachable, *when* Kairos boots or runs `/status` / `/briefing`, *then* it degrades gracefully without crashing or leaking credentials in logs, and `/status` reports honest `IMAP` health/watermark state.
+- **S6 — Forward-to-Kairos Read-Only `IMAP` Dropbox:**
+  - *Given* `IMAP_HOST`, `IMAP_USER`, and `IMAP_PASSWORD` are configured, *when* the read-only `IMAP` poller runs, *then* it acquires `{ readOnly: true }` (zero `SMTP` send tools), fetches only unseen messages above the persisted SQLite `UID`/`UIDVALIDITY` watermark (defeating RFC 3501 `N:*` traps and committing `pending_actions` + watermark atomically), enforces `IMAP_TLS=true` default (allowing `IMAP_TLS=false` strictly for loopback/RFC1918/Tailscale/`host.docker.internal` and rejecting octal IPv4 forms), and retries undelivered `source_kind='email'` cards preserving `_fallbackNotice`.
+  - *Given* a forwarded email arrives (plain text, safely stripped HTML, quoted-printable, RFC 2047 UTF-8, `message/rfc822`, and/or allowed attachments up to 15 MiB within a 20 MiB raw cap), *when* Kairos ingests it, *then* it feeds the exact `S3` zero-tool (`functionDeclarations: []`) extractor with `<untrusted_dropzone_content source="email">` framing, enforces fail-closed `IMAP_ALLOWED_SENDERS` across all envelope and unquoted `From` addresses when configured, and delivers `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons to the authorized primary Telegram chat.
+  - *Given* `IMAP` is unconfigured or temporarily unreachable, *when* Kairos boots or runs `/status` / `/briefing`, *then* it degrades gracefully without crashing or leaking credentials in logs, and `/status` reports honest `IMAP` health/watermark state.
+
+### Next Slice Acceptance Criteria (`S7` — Optional Two-Way `CalDAV` Provider)
+- *Given* `CALENDAR_BACKEND=caldav` with `CALDAV_URL`, `CALDAV_USERNAME`, and `CALDAV_PASSWORD` (allowing operator LAN/Tailscale hosts like Nextcloud/Radicale/Baikal alongside public HTTPS endpoints), *when* `createCalendarTools` runs, *then* read/write calendar tools (`listCalendarEvents`, `createCalendarEvent`, `updateCalendarEvent`, `deleteCalendarEvent`) are registered with deterministic verified receipts and `<untrusted_calendar_content backend="caldav">` framing.
+- *Given* `CALENDAR_BACKEND=caldav` is configured, *when* `listEvents`, `createEvent`, `updateEvent`, or `deleteEvent` executes, *then* it cleanly maps iCalendar `VEVENT` objects (timed, all-day, recurring `RRULE`, `TRANSP:TRANSPARENT`) without leaking `CALDAV_PASSWORD` in logs/errors, and handles timeouts gracefully in `/briefing` and `/status`.
+- *Given* `CALENDAR_BACKEND=caldav` is incomplete or unreachable, *when* Kairos boots or runs `/status` / `/briefing`, *then* it degrades gracefully with honest misconfigured/degraded status and zero crashes.
 
 ### Upcoming Slices (Rolling-Wave Outline)
 - **S3 (Telegram Dropzone):** SQLite `pending_actions` table + inline `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons surviving container restarts; zero-tool (`functionDeclarations: []`) structured extraction for PDFs, photos, voice notes, and forwarded messages; confirm-vs-ignore telemetry in `/status`.

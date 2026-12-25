@@ -687,7 +687,20 @@ export class KairosDb {
     return row ?? null;
   }
 
-  listUndeliveredPendingActions(chatId: string, kind: string): PendingActionRow[] {
+  listUndeliveredPendingActions(
+    chatId: string,
+    kind: string,
+    sourceKind?: string
+  ): PendingActionRow[] {
+    if (sourceKind) {
+      return this.db
+        .prepare(
+          `SELECT * FROM pending_actions
+           WHERE chat_id = ? AND kind = ? AND source_kind = ? AND status = 'pending' AND telegram_message_id IS NULL
+           ORDER BY id ASC`
+        )
+        .all(String(chatId), kind, sourceKind) as unknown as PendingActionRow[];
+    }
     return this.db
       .prepare(
         `SELECT * FROM pending_actions
@@ -767,6 +780,60 @@ export class KairosDb {
       const value = onClaimed(updatedRow);
       this.db.exec('COMMIT');
       return { outcome: 'resolved', row: updatedRow, value };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure if transaction was already aborted
+      }
+      throw err;
+    }
+  }
+
+  createPendingActionWithKvAtomically(input: {
+    chatId: string;
+    kind?: string;
+    sourceKind: string;
+    payloadJson: string;
+    modelUsed?: string | null;
+    createdAtMs?: number;
+    kvKey: string;
+    kvValue: string;
+  }): PendingActionRow {
+    const kind = input.kind || 'dropzone';
+    const createdAt = Math.round(input.createdAtMs ?? Date.now());
+    const chatId = String(input.chatId);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = this.db
+        .prepare(
+          `INSERT INTO pending_actions (chat_id, kind, source_kind, payload_json, status, model_used, created_at)
+           VALUES (?, ?, ?, ?, 'pending', ?, ?)`
+        )
+        .run(chatId, kind, input.sourceKind, input.payloadJson, input.modelUsed ?? null, createdAt);
+
+      this.db
+        .prepare(
+          `INSERT INTO kv_state (key, value, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
+        .run(input.kvKey, input.kvValue, createdAt);
+
+      this.db.exec('COMMIT');
+      return {
+        id: Number(res.lastInsertRowid),
+        chat_id: chatId,
+        kind,
+        source_kind: input.sourceKind,
+        payload_json: input.payloadJson,
+        status: 'pending',
+        resolution: null,
+        telegram_message_id: null,
+        model_used: input.modelUsed ?? null,
+        created_at: createdAt,
+        resolved_at: null,
+      };
     } catch (err) {
       try {
         this.db.exec('ROLLBACK');
