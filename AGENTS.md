@@ -1,5 +1,9 @@
 # AGENTS.md — Kairos Contributor & Coding-Agent Rules
 
+## Where to Start
+- Read [docs/PLAN.md](file:///home/ubuntu/projects/kairos/docs/PLAN.md) for the current product vision (v4 vendor-agnostic continuity layer), live operational state (primary Google account intentionally disconnected; `A1` replaces `gdrive:` backups), and ordered milestones **`A1`–`A6`**.
+- **Single-codebase rule:** Evolve `/home/ubuntu/projects/kairos` as the Core Engine. Keep personal data strictly in git-ignored `./vault`, `.env`, and the `kairos_state` Docker volume. Any future commercial hosting/billing control plane belongs in a separate private `kairos-cloud` repo.
+
 ## Architecture Overview
 - **Runtime:** Node 24 (`node:24-slim`), TypeScript, Telegraf (Telegram), `@google/genai`, built-in `node:sqlite`, `googleapis` (Google Calendar).
 - **Source layout (`agent/src/`):**
