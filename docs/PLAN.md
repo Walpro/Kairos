@@ -89,14 +89,14 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
 | **S0** | World-class agentic harness (`hooks.json`, `verify.sh`, `--network=none` tests, Telegraf Digital Twin, `ship-slice` skill) | 0.5 d | ✅ **DONE** |
 | **S1** | Day-0 recovery & trust ledger (`RESTIC_REPOSITORY` + scope badge, `CALENDAR_BACKEND=none\|google`, receipt anti-spoofing, `action_ledger`, `/recent`, 14d telemetry) | 1–2 h | ✅ **DONE** |
 | **S2** | Read-only `.ics` calendar provider (comma-separated feeds, RRULE expansion, dedicated fetch limit + cache) | 0.5 d | ✅ **DONE** |
-| **S3** | Telegram Dropzone & 1-tap confirm loop (`pending_actions` table, PDF/photo/voice/forward, zero-tool extraction) | 0.5 d | ⬜ **NEXT** |
-| **S4** | Portable context (`USER.md` 1-tap proposals) & local/Tailscale MCP Server (read/write Vault, Inbox, Reminders, `action_ledger`) | 0.5 d | ⬜ |
+| **S3** | Telegram Dropzone & 1-tap confirm loop (`pending_actions` table, PDF/photo/voice/forward, zero-tool extraction) | 0.5 d | ✅ **DONE** |
+| **S4** | Portable context (`USER.md` 1-tap proposals) & local/Tailscale MCP Server (read/write Vault, Inbox, Reminders, `action_ledger`) | 0.5 d | ⬜ **NEXT** |
 | **S5** | Multi-model router (`LLM_CHAIN`, canonical history translator, per-model tool profile, `npm run eval:model`) | 0.5–1 d | ⬜ |
 | **S6** | Forward-to-Kairos read-only `IMAP` adapter (zero `SMTP`, UID watermark, reuses `S3` pipeline) | 0.5 d | ⬜ |
 | **S7** | Optional two-way `CalDAV` provider (`tsdav` — defer if `.ics` + reminders suffice in dogfooding) | 0.5 d | ⬜ |
 | **S8** | 5-minute OSS onboarding (`npm run setup`, `vault.example/`, prototype cleanup, launch README) | 0.5 d | ⬜ |
 
-### Completed Slice Acceptance Criteria (`S0`–`S2`)
+### Completed Slice Acceptance Criteria (`S0`–`S3`)
 - **S0 — Hermetic Harness:**
   - *Given* an agent tries to read `.env` or write inside live `vault/`, *when* `pre_tool_guard.py` runs, *then* it emits `{"decision": "deny"}`.
   - *Given* `docker-compose.yml` contains any `0.0.0.0` or bare port mapping, *when* `verify.sh` runs, *then* it fails closed.
@@ -111,11 +111,16 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
   - *Given* an `.ics` feed with recurring events (`RRULE:FREQ=WEEKLY` / `FREQ=YEARLY`) up to 5 MB, *when* `/briefing` runs, *then* today/tomorrow instances are expanded in `TIMEZONE` and SSRF checks validate each URL/redirect (HTTPS-only, DNS-pinned, no downgrade).
   - *Given* the `.ics` feed temporarily times out, *when* `/briefing` runs, *then* cached last-known events are served with a staleness note instead of crashing the briefing.
 
-### Next Slice Acceptance Criteria (`S3` — Telegram Dropzone & 1-Tap Confirm)
-- *Given* a user sends a PDF, photo, voice note, or forwarded message, *when* Kairos extracts it, *then* the model is called with `functionDeclarations: []` (zero tools) and returns a pure JSON proposal rendered as a card with `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons.
-- *Given* a proposal card is pending, *when* the container restarts, *then* the payload is still loaded from SQLite `pending_actions` (Telegram `callback_data` carries only a short ID ≤ 64 bytes) and tapping a button still works.
-- *Given* a user double-taps `[✅ Save All]`, *when* both callbacks arrive, *then* exactly one atomic commit writes to `vault/` + reminders, emits one verified receipt in `action_ledger`, and the second tap is rejected.
-- *Given* cards were confirmed or ignored, *when* `/status` runs, *then* it shows the Dropzone confirm-vs-ignore rate.
+- **S3 — Telegram Dropzone & 1-Tap Confirm:**
+  - *Given* a user sends a PDF, photo, voice note, or forwarded message, *when* Kairos extracts it, *then* the model is called with `functionDeclarations: []` (zero tools) and returns a pure JSON proposal rendered as a card with `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons.
+  - *Given* a proposal card is pending, *when* the container restarts, *then* the payload is still loaded from SQLite `pending_actions` (Telegram `callback_data` carries only a short ID ≤ 64 bytes) and tapping a button still works.
+  - *Given* a user double-taps `[✅ Save All]`, *when* both callbacks arrive, *then* exactly one atomic commit writes to `vault/` + reminders (with disk snapshot rollback on mid-commit failure), emits one verified receipt batch in `action_ledger`, and the second tap is rejected.
+  - *Given* cards were confirmed or ignored, *when* `/status` runs, *then* it shows the Dropzone confirm-vs-ignore rate.
+
+### Next Slice Acceptance Criteria (`S4` — Portable Context `USER.md` & Personal MCP Server)
+- *Given* durable user preferences/facts emerge in chat, *when* Kairos proposes saving them to `vault/USER.md`, *then* they are persisted as `pending_actions` cards and written to `USER.md` only after explicit 1-tap approval (never blindly auto-written).
+- *Given* a new self-hoster clones the repo, *when* they inspect `vault.example/`, *then* clean starter templates (`SOUL.example.md`, `USER.example.md`, `Inbox.example.md`, `Goals.example.md`) exist with zero personal data.
+- *Given* Antigravity, Claude Desktop, or Cursor connects to Kairos's MCP server, *when* it invokes authenticated tools over `127.0.0.1` or the Tailscale IP (zero `0.0.0.0` ports), *then* it can search/read/write the vault (via `safeVaultPath`), manage Inbox/reminders, read calendar events, and inspect `action_ledger`.
 
 ### Upcoming Slices (Rolling-Wave Outline)
 - **S3 (Telegram Dropzone):** SQLite `pending_actions` table + inline `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons surviving container restarts; zero-tool (`functionDeclarations: []`) structured extraction for PDFs, photos, voice notes, and forwarded messages; confirm-vs-ignore telemetry in `/status`.

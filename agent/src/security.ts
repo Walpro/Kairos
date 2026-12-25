@@ -80,20 +80,39 @@ export function safeVaultPath(
     }
   }
 
-  // Symlink escape guard: check deepest existing ancestor
+  // Symlink escape guard: check deepest existing ancestor AND reject dangling symlinks
   if (fs.existsSync(root)) {
     const realRoot = fs.realpathSync(root);
     let probe = resolved;
-    while (!fs.existsSync(probe)) {
+    while (true) {
+      let lstat: fs.Stats | null = null;
+      try {
+        lstat = fs.lstatSync(probe);
+      } catch {
+        lstat = null;
+      }
+      if (lstat) {
+        if (lstat.isSymbolicLink()) {
+          let realTarget: string;
+          try {
+            realTarget = fs.realpathSync(probe);
+          } catch {
+            throw new Error('Dangling symlink traversal blocked');
+          }
+          if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+            throw new Error('Symlink traversal blocked');
+          }
+          break;
+        }
+        const realProbe = fs.realpathSync(probe);
+        if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) {
+          throw new Error('Symlink traversal blocked');
+        }
+        break;
+      }
       const parent = path.dirname(probe);
       if (parent === probe) break;
       probe = parent;
-    }
-    if (fs.existsSync(probe)) {
-      const realProbe = fs.realpathSync(probe);
-      if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) {
-        throw new Error('Symlink traversal blocked');
-      }
     }
   }
 

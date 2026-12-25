@@ -1,6 +1,18 @@
 import { Context, Markup, Telegraf } from 'telegraf';
 import { formatBackupStatusLine, readBackupStatus, runMorningBriefing } from './briefing';
 import type { KairosDb } from './db';
+import {
+  MAX_DROPZONE_FILE_BYTES,
+  buildDropzoneCallbackData,
+  buildFallbackDropzoneProposal,
+  commitDropzoneDecision,
+  extractDropzoneProposal,
+  formatDropzoneProposalCard,
+  formatDropzoneTelemetryLine,
+  parseDropzoneCallbackData,
+  resolveDropzoneMimeType,
+  type DropzoneExtractInput,
+} from './dropzone';
 import type { LlmClient } from './llm';
 import type { CalendarProvider } from './providers/calendar';
 import { runAgentTurn, type CalendarModeHint } from './runtime';
@@ -18,6 +30,10 @@ export type TelegramCallApiFn = (
   payload: Record<string, any>
 ) => Promise<any>;
 
+export type TelegramFileDownloader = (
+  fileId: string
+) => Promise<{ data: Buffer; filePath?: string }>;
+
 export interface CreateKairosBotDeps {
   botToken?: string;
   allowedTelegramUserIds: Set<number>;
@@ -31,6 +47,7 @@ export interface CreateKairosBotDeps {
   startedAtMs?: number;
   nowFn?: () => Date;
   callApiOverride?: TelegramCallApiFn;
+  downloadFileOverride?: TelegramFileDownloader;
 }
 
 export interface KairosBotHandle {
@@ -65,6 +82,104 @@ async function sendLongReply(ctx: any, text: string, extra?: any): Promise<any> 
 function getCalendarModeHint(provider: CalendarProvider): CalendarModeHint {
   if (!provider.enabled) return 'disabled';
   return provider.readOnly ? 'readonly' : 'readwrite';
+}
+
+function scrubBotToken(text: string, botToken: string): string {
+  let out = text;
+  if (botToken) {
+    out = out.split(botToken).join('[REDACTED_TOKEN]');
+  }
+  return out.replace(/\/bot[^/\s]+/gi, '/bot[REDACTED]');
+}
+
+export function isForwardedTelegramMessage(msg: Record<string, any> | undefined): boolean {
+  if (!msg || typeof msg !== 'object') return false;
+  return Boolean(
+    msg.forward_origin ||
+      msg.forward_date ||
+      msg.forward_from ||
+      msg.forward_from_chat ||
+      msg.forward_sender_name
+  );
+}
+
+async function defaultDownloadTelegramFile(
+  bot: Telegraf,
+  botToken: string,
+  fileId: string,
+  maxBytes: number
+): Promise<{ data: Buffer; filePath?: string }> {
+  try {
+    const file = await bot.telegram.getFile(fileId);
+    const filePath = file.file_path;
+    if (!filePath || typeof filePath !== 'string') {
+      throw new Error('Telegram did not return a file_path');
+    }
+    if (typeof file.file_size === 'number' && file.file_size > maxBytes) {
+      throw new Error(`Attachment exceeds maximum size (${maxBytes} bytes)`);
+    }
+    if (
+      filePath.includes('\0') ||
+      filePath.includes('..') ||
+      filePath.includes('\\') ||
+      filePath.includes('?') ||
+      filePath.includes('#') ||
+      /%2e|%2f/i.test(filePath) ||
+      /^https?:/i.test(filePath)
+    ) {
+      throw new Error('Invalid Telegram file_path');
+    }
+    const cleanPath = filePath.replace(/^\/+/, '');
+    const expectedPrefix = `/file/bot${botToken}/`;
+    const url = new URL(`https://api.telegram.org${expectedPrefix}${cleanPath}`);
+    if (url.origin !== 'https://api.telegram.org' || !url.pathname.startsWith(expectedPrefix)) {
+      throw new Error('Unexpected Telegram file origin');
+    }
+
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error('Unexpected redirect downloading Telegram file');
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Telegram file download failed (HTTP ${res.status})`);
+    }
+    const cl = Number(res.headers.get('content-length') || '0');
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Attachment exceeds maximum size (${maxBytes} bytes)`);
+    }
+    if (!res.body) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > maxBytes) {
+        throw new Error(`Attachment exceeds maximum size (${maxBytes} bytes)`);
+      }
+      return { data: buf, filePath };
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Attachment exceeds maximum size (${maxBytes} bytes)`);
+        }
+        chunks.push(value);
+      }
+    }
+    return { data: Buffer.concat(chunks), filePath };
+  } catch (err: any) {
+    throw new Error(scrubBotToken(err?.message || String(err), botToken));
+  }
 }
 
 export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
@@ -114,6 +229,86 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     }
   }
 
+  const downloadFile: TelegramFileDownloader =
+    deps.downloadFileOverride ??
+    ((fileId) => defaultDownloadTelegramFile(bot, token, fileId, MAX_DROPZONE_FILE_BYTES));
+
+  async function handleDropzoneIngestion(ctx: any, input: DropzoneExtractInput): Promise<void> {
+    const chatId = String(ctx.chat?.id || '');
+    if (!chatId) return;
+    if (ctx.chat?.type === 'private') {
+      deps.db.setPrimaryChatId(chatId);
+    }
+
+    const now = nowFn();
+    await ctx.sendChatAction('typing');
+
+    let proposal;
+    let modelUsed = 'fallback-template';
+    let fallbackNotice: string | undefined;
+
+    try {
+      const extracted = await extractDropzoneProposal(
+        {
+          llm: deps.llm,
+          vaultDir: deps.vaultDir,
+          timezone: deps.timezone,
+          now,
+        },
+        input
+      );
+      proposal = extracted.proposal;
+      modelUsed = extracted.modelUsed;
+    } catch (err: any) {
+      console.error(
+        `[Dropzone] Extraction failed (${input.sourceKind}):`,
+        scrubBotToken(err?.message || String(err), token)
+      );
+      const fallbackText = (input.text || '').trim();
+      if (!fallbackText) {
+        await ctx.reply(
+          'Could not extract structured items from this attachment. No actions were taken.'
+        );
+        return;
+      }
+      proposal = buildFallbackDropzoneProposal(input.sourceKind, fallbackText, {
+        vaultDir: deps.vaultDir,
+        now,
+        fileName: input.fileName,
+      });
+      fallbackNotice = 'AI extraction unavailable — saved text as a quick Inbox proposal.';
+    }
+
+    const pendingRow = deps.db.createPendingAction({
+      chatId,
+      kind: 'dropzone',
+      sourceKind: input.sourceKind,
+      payloadJson: JSON.stringify(proposal),
+      modelUsed,
+      createdAtMs: now.getTime(),
+    });
+
+    const cardText = formatDropzoneProposalCard(
+      pendingRow.id,
+      input.sourceKind,
+      proposal,
+      deps.timezone,
+      fallbackNotice
+    );
+    const keyboard = Markup.inlineKeyboard([
+      [
+        Markup.button.callback('✅ Save All', buildDropzoneCallbackData('all', pendingRow.id)),
+        Markup.button.callback('📥 Inbox Only', buildDropzoneCallbackData('inbox', pendingRow.id)),
+        Markup.button.callback('🗑 Ignore', buildDropzoneCallbackData('ignore', pendingRow.id)),
+      ],
+    ]);
+
+    const sentMsg = await sendLongReply(ctx, cardText, keyboard);
+    if (sentMsg?.message_id) {
+      deps.db.setPendingActionTelegramMessageId(pendingRow.id, sentMsg.message_id);
+    }
+  }
+
   // FIRST middleware: fail-closed Telegram user allowlist
   bot.use(async (ctx, next) => {
     const userId = ctx.from?.id;
@@ -154,6 +349,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
         '• /reset — Clear recent chat history',
         '',
         'Every write action appends a "✅ Verified Actions:" receipt footer.',
+        'Drop a PDF, photo, voice note, or forwarded message for 1-tap capture.',
       ].join('\n')
     );
   });
@@ -169,6 +365,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     const calStatus = await deps.calendarProvider.getStatus();
     const actions7d = deps.db.countVerifiedActionsSince(now.getTime() - 7 * 86_400_000);
     const activeDays14d = deps.db.countActiveUsefulDays(14, now, deps.timezone);
+    const dropzoneLine = formatDropzoneTelemetryLine(deps.db.getDropzoneTelemetry());
     const lastRun = deps.db.getLastBriefingRun();
     const briefingLine = lastRun
       ? `${lastRun.run_date} — ${lastRun.status} (${lastRun.model_used || 'n/a'}${lastRun.feedback ? `, rated ${lastRun.feedback}` : ''})`
@@ -185,6 +382,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
         `• Pending briefing agenda: ${pendingAgenda}`,
         `• Verified actions (7d): ${actions7d}`,
         `• Active useful days (14d): ${activeDays14d}/14`,
+        `• ${dropzoneLine}`,
         `• ${backupLine}`,
         `• Last briefing: ${briefingLine}`,
       ].join('\n')
@@ -241,9 +439,249 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     );
   });
 
+  bot.action(/^dz:(all|inbox|ignore):(\d+)$/, async (ctx) => {
+    const parsedCb = parseDropzoneCallbackData(String((ctx.callbackQuery as any)?.data || ''));
+    if (!parsedCb) {
+      await ctx.answerCbQuery('Invalid action.').catch(() => {});
+      return;
+    }
+    const { decision, pendingId } = parsedCb;
+    const rawChatId = ctx.chat?.id ?? (ctx.callbackQuery as any)?.message?.chat?.id;
+    const chatId = rawChatId !== undefined && rawChatId !== null ? String(rawChatId) : '';
+    if (!chatId) {
+      await ctx.answerCbQuery('Unable to verify chat.').catch(() => {});
+      return;
+    }
+
+    let res;
+    try {
+      res = commitDropzoneDecision(
+        {
+          db: deps.db,
+          vaultDir: deps.vaultDir,
+          timezone: deps.timezone,
+          now: nowFn(),
+        },
+        { pendingId, chatId, decision }
+      );
+    } catch (err: any) {
+      console.error(
+        `[Dropzone] Commit error for pending #${pendingId}:`,
+        scrubBotToken(err?.message || String(err), token)
+      );
+      await ctx.answerCbQuery('Save failed — nothing was changed.').catch(() => {});
+      return;
+    }
+
+    if (res.outcome === 'not_found' || res.outcome === 'already_resolved') {
+      await ctx.answerCbQuery(res.message).catch(() => {});
+      return;
+    }
+
+    const toast =
+      decision === 'all'
+        ? 'Saved!'
+        : decision === 'inbox'
+          ? 'Saved to Inbox!'
+          : 'Discarded.';
+    await ctx.answerCbQuery(toast).catch((err) => {
+      console.warn('[Dropzone] answerCbQuery warning:', scrubBotToken(err?.message || String(err), token));
+    });
+    await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
+    try {
+      await sendLongReply(ctx, res.replyText);
+    } catch (err: any) {
+      console.error(
+        `[Dropzone] Failed sending commit reply for pending #${pendingId}:`,
+        scrubBotToken(err?.message || String(err), token)
+      );
+    }
+  });
+
+  bot.on('document', async (ctx) => {
+    const doc = (ctx.message as any)?.document;
+    if (!doc?.file_id) return;
+    if (typeof doc.file_size === 'number' && doc.file_size > MAX_DROPZONE_FILE_BYTES) {
+      await ctx.reply(
+        `File too large (limit ${(MAX_DROPZONE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB).`
+      );
+      return;
+    }
+    const resolved = resolveDropzoneMimeType(doc.mime_type, doc.file_name);
+    if (!resolved) {
+      await ctx.reply(
+        'Unsupported attachment type. Supported: PDF, images (JPG/PNG/WebP/HEIC), audio/voice, and TXT/MD.'
+      );
+      return;
+    }
+    try {
+      const downloaded = await downloadFile(doc.file_id);
+      if (downloaded.data.byteLength > MAX_DROPZONE_FILE_BYTES) {
+        await ctx.reply(
+          `File too large (limit ${(MAX_DROPZONE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB).`
+        );
+        return;
+      }
+      const caption = typeof (ctx.message as any).caption === 'string'
+        ? (ctx.message as any).caption.trim()
+        : '';
+      const sourceKind = resolved.kind === 'pdf' ? 'pdf' : resolved.kind === 'image' ? 'photo' : resolved.kind === 'audio' ? 'voice' : 'document';
+      if (resolved.kind === 'text') {
+        const textBody = downloaded.data.toString('utf8').slice(0, 40_000);
+        const combined = caption ? `${caption}\n\n${textBody}` : textBody;
+        await handleDropzoneIngestion(ctx, {
+          sourceKind,
+          fileName: doc.file_name,
+          text: combined,
+        });
+        return;
+      }
+      await handleDropzoneIngestion(ctx, {
+        sourceKind,
+        fileName: doc.file_name,
+        text: caption || undefined,
+        media: { mimeType: resolved.mimeType, data: downloaded.data },
+      });
+    } catch (err: any) {
+      console.error(
+        '[Dropzone] Document download error:',
+        scrubBotToken(err?.message || String(err), token)
+      );
+      await ctx.reply('Failed to download attachment. No actions were taken.');
+    }
+  });
+
+  bot.on('photo', async (ctx) => {
+    const photos = (ctx.message as any)?.photo;
+    if (!Array.isArray(photos) || photos.length === 0) return;
+    const largest = photos[photos.length - 1];
+    if (!largest?.file_id) return;
+    if (typeof largest.file_size === 'number' && largest.file_size > MAX_DROPZONE_FILE_BYTES) {
+      await ctx.reply(
+        `Photo too large (limit ${(MAX_DROPZONE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB).`
+      );
+      return;
+    }
+    try {
+      const downloaded = await downloadFile(largest.file_id);
+      if (downloaded.data.byteLength > MAX_DROPZONE_FILE_BYTES) {
+        await ctx.reply(
+          `Photo too large (limit ${(MAX_DROPZONE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB).`
+        );
+        return;
+      }
+      const resolved = resolveDropzoneMimeType(undefined, downloaded.filePath) ?? {
+        mimeType: 'image/jpeg',
+        kind: 'image' as const,
+      };
+      const caption = typeof (ctx.message as any).caption === 'string'
+        ? (ctx.message as any).caption.trim()
+        : '';
+      await handleDropzoneIngestion(ctx, {
+        sourceKind: 'photo',
+        text: caption || undefined,
+        media: { mimeType: resolved.mimeType, data: downloaded.data },
+      });
+    } catch (err: any) {
+      console.error(
+        '[Dropzone] Photo download error:',
+        scrubBotToken(err?.message || String(err), token)
+      );
+      await ctx.reply('Failed to download photo. No actions were taken.');
+    }
+  });
+
+  bot.on('voice', async (ctx) => {
+    const voice = (ctx.message as any)?.voice;
+    if (!voice?.file_id) return;
+    if (typeof voice.file_size === 'number' && voice.file_size > MAX_DROPZONE_FILE_BYTES) {
+      await ctx.reply(
+        `Voice note too large (limit ${(MAX_DROPZONE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB).`
+      );
+      return;
+    }
+    try {
+      const downloaded = await downloadFile(voice.file_id);
+      if (downloaded.data.byteLength > MAX_DROPZONE_FILE_BYTES) {
+        await ctx.reply(
+          `Voice note too large (limit ${(MAX_DROPZONE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB).`
+        );
+        return;
+      }
+      const resolved = resolveDropzoneMimeType(voice.mime_type || 'audio/ogg', downloaded.filePath) ?? {
+        mimeType: 'audio/ogg',
+        kind: 'audio' as const,
+      };
+      const caption = typeof (ctx.message as any).caption === 'string'
+        ? (ctx.message as any).caption.trim()
+        : '';
+      await handleDropzoneIngestion(ctx, {
+        sourceKind: 'voice',
+        text: caption || undefined,
+        media: { mimeType: resolved.mimeType, data: downloaded.data },
+      });
+    } catch (err: any) {
+      console.error(
+        '[Dropzone] Voice download error:',
+        scrubBotToken(err?.message || String(err), token)
+      );
+      await ctx.reply('Failed to download voice note. No actions were taken.');
+    }
+  });
+
+  bot.on('audio', async (ctx) => {
+    const audio = (ctx.message as any)?.audio;
+    if (!audio?.file_id) return;
+    if (typeof audio.file_size === 'number' && audio.file_size > MAX_DROPZONE_FILE_BYTES) {
+      await ctx.reply(
+        `Audio file too large (limit ${(MAX_DROPZONE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB).`
+      );
+      return;
+    }
+    const resolved = resolveDropzoneMimeType(audio.mime_type, audio.file_name);
+    if (!resolved || resolved.kind !== 'audio') {
+      await ctx.reply('Unsupported audio format. Supported: OGG, MP3, M4A, WAV, WebM, AAC.');
+      return;
+    }
+    try {
+      const downloaded = await downloadFile(audio.file_id);
+      if (downloaded.data.byteLength > MAX_DROPZONE_FILE_BYTES) {
+        await ctx.reply(
+          `Audio file too large (limit ${(MAX_DROPZONE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB).`
+        );
+        return;
+      }
+      const caption = typeof (ctx.message as any).caption === 'string'
+        ? (ctx.message as any).caption.trim()
+        : '';
+      await handleDropzoneIngestion(ctx, {
+        sourceKind: 'voice',
+        fileName: audio.file_name,
+        text: caption || undefined,
+        media: { mimeType: resolved.mimeType, data: downloaded.data },
+      });
+    } catch (err: any) {
+      console.error(
+        '[Dropzone] Audio download error:',
+        scrubBotToken(err?.message || String(err), token)
+      );
+      await ctx.reply('Failed to download audio file. No actions were taken.');
+    }
+  });
+
   bot.on('text', async (ctx) => {
     const userText = ctx.message.text.trim();
-    if (!userText || userText.startsWith('/')) return;
+    if (!userText) return;
+
+    if (isForwardedTelegramMessage(ctx.message as any)) {
+      await handleDropzoneIngestion(ctx, {
+        sourceKind: 'forward',
+        text: userText,
+      });
+      return;
+    }
+
+    if (userText.startsWith('/')) return;
 
     const chatId = String(ctx.chat?.id || '');
     if (!chatId) return;

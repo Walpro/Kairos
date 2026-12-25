@@ -46,6 +46,30 @@ export interface ActionLedgerRow {
   created_at: number;
 }
 
+export type PendingActionStatus = 'pending' | 'confirmed' | 'ignored';
+export type PendingActionResolution = 'save_all' | 'inbox_only' | 'ignore';
+
+export interface PendingActionRow {
+  id: number;
+  chat_id: string;
+  kind: string;
+  source_kind: string;
+  payload_json: string;
+  status: PendingActionStatus;
+  resolution: PendingActionResolution | null;
+  telegram_message_id: number | null;
+  model_used: string | null;
+  created_at: number;
+  resolved_at: number | null;
+}
+
+export interface DropzoneTelemetry {
+  confirmed: number;
+  ignored: number;
+  pending: number;
+  confirmRatePct: number | null;
+}
+
 function formatYmdInTimezone(date: Date, timezone: string): string {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: timezone,
@@ -77,6 +101,7 @@ export class KairosDb {
   private initSchema(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
 
       CREATE TABLE IF NOT EXISTS kv_state (
@@ -137,6 +162,21 @@ export class KairosDb {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_action_ledger_created_at ON action_ledger (created_at);
+
+      CREATE TABLE IF NOT EXISTS pending_actions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'dropzone',
+        source_kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        resolution TEXT,
+        telegram_message_id INTEGER,
+        model_used TEXT,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_pending_actions_chat_status ON pending_actions (chat_id, status, id);
     `);
   }
 
@@ -593,5 +633,166 @@ export class KairosDb {
     }
 
     return activeDates.size;
+  }
+
+  createPendingAction(input: {
+    chatId: string;
+    kind?: string;
+    sourceKind: string;
+    payloadJson: string;
+    modelUsed?: string | null;
+    createdAtMs?: number;
+  }): PendingActionRow {
+    const kind = input.kind || 'dropzone';
+    const createdAt = Math.round(input.createdAtMs ?? Date.now());
+    const chatId = String(input.chatId);
+    const res = this.db
+      .prepare(
+        `INSERT INTO pending_actions (chat_id, kind, source_kind, payload_json, status, model_used, created_at)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?)`
+      )
+      .run(chatId, kind, input.sourceKind, input.payloadJson, input.modelUsed ?? null, createdAt);
+
+    return {
+      id: Number(res.lastInsertRowid),
+      chat_id: chatId,
+      kind,
+      source_kind: input.sourceKind,
+      payload_json: input.payloadJson,
+      status: 'pending',
+      resolution: null,
+      telegram_message_id: null,
+      model_used: input.modelUsed ?? null,
+      created_at: createdAt,
+      resolved_at: null,
+    };
+  }
+
+  setPendingActionTelegramMessageId(id: number, messageId: number): void {
+    this.db
+      .prepare('UPDATE pending_actions SET telegram_message_id = ? WHERE id = ?')
+      .run(Math.round(messageId), id);
+  }
+
+  getPendingAction(id: number, chatId?: string): PendingActionRow | null {
+    if (chatId !== undefined) {
+      const row = this.db
+        .prepare('SELECT * FROM pending_actions WHERE id = ? AND chat_id = ?')
+        .get(id, String(chatId)) as unknown as PendingActionRow | undefined;
+      return row ?? null;
+    }
+    const row = this.db
+      .prepare('SELECT * FROM pending_actions WHERE id = ?')
+      .get(id) as unknown as PendingActionRow | undefined;
+    return row ?? null;
+  }
+
+  resolvePendingActionAtomically<T>(
+    input: {
+      id: number;
+      chatId: string;
+      kind?: string;
+      status: 'confirmed' | 'ignored';
+      resolution: PendingActionResolution;
+      resolvedAtMs?: number;
+    },
+    onClaimed: (row: PendingActionRow) => T
+  ):
+    | { outcome: 'not_found' }
+    | { outcome: 'already_resolved'; row: PendingActionRow }
+    | { outcome: 'resolved'; row: PendingActionRow; value: T } {
+    const chatId = String(input.chatId);
+    const kindFilter = input.kind ?? null;
+    const resolvedAt = Math.round(input.resolvedAtMs ?? Date.now());
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = (
+        kindFilter
+          ? this.db
+              .prepare('SELECT * FROM pending_actions WHERE id = ? AND chat_id = ? AND kind = ?')
+              .get(input.id, chatId, kindFilter)
+          : this.db
+              .prepare('SELECT * FROM pending_actions WHERE id = ? AND chat_id = ?')
+              .get(input.id, chatId)
+      ) as unknown as PendingActionRow | undefined;
+      if (!existing) {
+        this.db.exec('COMMIT');
+        return { outcome: 'not_found' };
+      }
+      if (existing.status !== 'pending') {
+        this.db.exec('COMMIT');
+        return { outcome: 'already_resolved', row: existing };
+      }
+
+      const updateRes = kindFilter
+        ? this.db
+            .prepare(
+              `UPDATE pending_actions
+               SET status = ?, resolution = ?, resolved_at = ?
+               WHERE id = ? AND chat_id = ? AND kind = ? AND status = 'pending'`
+            )
+            .run(input.status, input.resolution, resolvedAt, input.id, chatId, kindFilter)
+        : this.db
+            .prepare(
+              `UPDATE pending_actions
+               SET status = ?, resolution = ?, resolved_at = ?
+               WHERE id = ? AND chat_id = ? AND status = 'pending'`
+            )
+            .run(input.status, input.resolution, resolvedAt, input.id, chatId);
+
+      if (Number(updateRes.changes) !== 1) {
+        const latest = this.db
+          .prepare('SELECT * FROM pending_actions WHERE id = ? AND chat_id = ?')
+          .get(input.id, chatId) as unknown as PendingActionRow;
+        this.db.exec('COMMIT');
+        return { outcome: 'already_resolved', row: latest };
+      }
+
+      const updatedRow: PendingActionRow = {
+        ...existing,
+        status: input.status,
+        resolution: input.resolution,
+        resolved_at: resolvedAt,
+      };
+      const value = onClaimed(updatedRow);
+      this.db.exec('COMMIT');
+      return { outcome: 'resolved', row: updatedRow, value };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure if transaction was already aborted
+      }
+      throw err;
+    }
+  }
+
+  getDropzoneTelemetry(): DropzoneTelemetry {
+    const rows = this.db
+      .prepare(
+        `SELECT status, COUNT(*) AS cnt
+         FROM pending_actions
+         WHERE kind = 'dropzone'
+         GROUP BY status`
+      )
+      .all() as unknown as Array<{ status: string; cnt: number }>;
+
+    let confirmed = 0;
+    let ignored = 0;
+    let pending = 0;
+    for (const row of rows) {
+      const count = Number(row.cnt ?? 0);
+      if (row.status === 'confirmed') confirmed = count;
+      else if (row.status === 'ignored') ignored = count;
+      else if (row.status === 'pending') pending = count;
+    }
+
+    const decided = confirmed + ignored;
+    return {
+      confirmed,
+      ignored,
+      pending,
+      confirmRatePct: decided > 0 ? Math.round((confirmed / decided) * 100) : null,
+    };
   }
 }

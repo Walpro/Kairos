@@ -10,14 +10,15 @@
 - **Source layout (`agent/src/`):**
   - `config.ts` — Environment configuration, defaults & `parseCalendarBackend`.
   - `security.ts` — Telegram sender allowlist, `safeVaultPath`, SSRF URL validation, `safeFetchWebpage`.
-  - `db.ts` — `KairosDb` (`node:sqlite` `DatabaseSync`) for reminders, briefing agenda, briefing runs, `action_ledger`, capped chat history, dogfood telemetry, and KV state.
+  - `db.ts` — `KairosDb` (`node:sqlite` `DatabaseSync`) for reminders, briefing agenda, briefing runs, `action_ledger`, `pending_actions` (atomic 1-tap confirmations), capped chat history, dogfood telemetry, and KV state.
   - `llm.ts` — `LlmClient` abstraction, `GeminiLlmClient` (retry + fallback chain), and `ScriptedFakeLlmClient` for tests.
   - `google.ts` — Google Calendar v3 helpers (`buildCalendarEventResource`, OAuth verification, CRUD).
   - `providers/calendar/` — `CalendarProvider` interface, `DisabledCalendarProvider` (`none`), `GoogleCalendarProvider` (`google`), read-only `IcsCalendarProvider` (`ics.ts`: HTTPS-only DNS-pinned fetch, 5 MB cap, RRULE expansion, stale-cache fallback), and an upcoming `caldav` stub.
   - `tools/` — Tool registry (`index.ts`) and domain tool modules (`vaultTools.ts`, `stateTools.ts`, `calendarTools.ts`, `webTools.ts`).
   - `runtime.ts` — Shared agent turn loop (`runAgentTurn`), `stripSpoofedReceipts`, `action_ledger` recording, and deterministic receipt footer.
   - `briefing.ts` — Deterministic context gathering (provider-aware calendar + backup scope badge), LLM synthesis, and outage-proof fallback briefing.
-  - `bot.ts` — Extracted Telegraf factory (`createKairosBot`) supporting offline `callApiOverride` Digital-Twin testing via `bot.handleUpdate`.
+  - `dropzone.ts` — Zero-tool (`functionDeclarations: []`) untrusted PDF/photo/voice/forward extraction, strict proposal sanitization, proposal card formatting, and atomic 1-tap `pending_actions` commit with disk snapshot rollback.
+  - `bot.ts` — Extracted Telegraf factory (`createKairosBot`) supporting offline `callApiOverride` and `downloadFileOverride` Digital-Twin testing via `bot.handleUpdate`, plus Dropzone handlers and confirm-vs-ignore telemetry in `/status`.
   - `index.ts` — Slim entrypoint wiring config, providers, cron schedulers, and local `/health`.
   - `regression.test.ts` — 3-tier unit, adversarial security, golden replay, and Telegraf Digital-Twin tests (`node:test`).
 - **Agentic harness:**

@@ -10,6 +10,7 @@ export interface LlmGenerateParams {
   systemInstruction: string;
   contents: Content[];
   functionDeclarations?: FunctionDeclaration[];
+  responseMimeType?: string;
 }
 
 export interface LlmGenerateResult {
@@ -109,6 +110,9 @@ export function createGeminiLlmClient(options: {
       const config: Record<string, unknown> = {
         systemInstruction: params.systemInstruction,
       };
+      if (params.responseMimeType) {
+        config.responseMimeType = params.responseMimeType;
+      }
       if (params.functionDeclarations && params.functionDeclarations.length > 0) {
         config.tools = [{ functionDeclarations: params.functionDeclarations }];
       }
