@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { Content, Part } from '@google/genai';
 import type { KairosDb } from './db';
-import type { LlmClient } from './llm';
+import { isCoreToolName, type LlmClient } from './llm';
 import { formatLocalDateTime, formatLocalYmd, type ToolRegistry } from './tools';
 import { readUserProfileMarkdown } from './userProfile';
 
@@ -254,6 +254,18 @@ export async function runAgentTurn(
 
     const responseParts: Part[] = [];
     for (const call of result.functionCalls) {
+      if (result.toolProfileUsed === 'core' && !isCoreToolName(call.name)) {
+        console.warn(`[Runtime] Blocked non-core tool "${call.name}" under core tool profile.`);
+        const fnResp: Record<string, any> = {
+          name: call.name,
+          response: {
+            result: `Error: Tool "${call.name}" is not available in core tool profile.`,
+          },
+        };
+        if (call.id) fnResp.id = call.id;
+        responseParts.push({ functionResponse: fnResp } as Part);
+        continue;
+      }
       console.log(`>> TOOL CALLED: ${call.name} ${JSON.stringify(call.args)}`);
       const execResult = await deps.tools.execute(call.name, call.args, {
         chatId,

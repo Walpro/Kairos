@@ -7,7 +7,7 @@ import * as path from 'path';
 import type { Content } from '@google/genai';
 import { createKairosBot, type TelegramApiCall } from './bot';
 import { formatBackupStatusLine, runMorningBriefing } from './briefing';
-import { parseAllowedUserIds } from './config';
+import { parseAllowedUserIds, loadConfig } from './config';
 import { KairosDb } from './db';
 import {
   MAX_DROPZONE_FILE_BYTES,
@@ -25,7 +25,21 @@ import {
   formatCalendarAuthStatus,
   verifyGoogleCalendarAuth,
 } from './google';
-import { ResilientLlmClient, ScriptedFakeLlmClient } from './llm';
+import {
+  CORE_TOOL_NAMES,
+  OpenAiCompatibleLlmClient,
+  ResilientLlmClient,
+  ScriptedFakeLlmClient,
+  createMultiModelLlmClient,
+  filterFunctionDeclarationsForProfile,
+  filterRunnableLlmChain,
+  formatLlmChainLabel,
+  parseLlmChain,
+  scrubLlmSecrets,
+  translateContentsToOpenAiMessages,
+  validateOpenAiBaseUrl,
+} from './llm';
+import { formatModelEvalReport, runModelReadinessEval } from './evalModel';
 import {
   MAX_MCP_BODY_BYTES,
   createKairosMcpServer,
@@ -3303,6 +3317,610 @@ test('S4 Digital Twin: End-to-end Cross-AI Continuity between Desktop MCP and Te
     assert.match(statusText, /MCP server: ✅ enabled/);
   } finally {
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    db.close();
+    cleanup();
+  }
+});
+
+test('S5 Unit: parseLlmChain, empty GEMINI_API_KEY boot config, history translator, core profile, and evalModel', async () => {
+  // 1. parseLlmChain preserves Ollama :tag, parses @core/@full, skips unknown provider prefix
+  const warnings: string[] = [];
+  const parsed = parseLlmChain(
+    {
+      LLM_CHAIN:
+        'gemini-3.5-flash-lite, openai:gpt-4o-mini, ollama:qwen2.5:3b-instruct-q4_K_M, bogus:model, ollama:llama3.2:3b@full, gemini:gemini-3.1-flash-lite@core',
+    },
+    (m) => warnings.push(m)
+  );
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /bogus/);
+  assert.deepEqual(
+    parsed.map((e) => ({ id: e.id, provider: e.provider, model: e.model, profile: e.toolProfile })),
+    [
+      { id: 'gemini-3.5-flash-lite', provider: 'gemini', model: 'gemini-3.5-flash-lite', profile: 'full' },
+      { id: 'openai:gpt-4o-mini', provider: 'openai', model: 'gpt-4o-mini', profile: 'full' },
+      { id: 'ollama:qwen2.5:3b-instruct-q4_K_M', provider: 'ollama', model: 'qwen2.5:3b-instruct-q4_K_M', profile: 'core' },
+      { id: 'ollama:llama3.2:3b', provider: 'ollama', model: 'llama3.2:3b', profile: 'full' },
+      { id: 'gemini-3.1-flash-lite', provider: 'gemini', model: 'gemini-3.1-flash-lite', profile: 'core' },
+    ]
+  );
+
+  // 2. Empty GEMINI_API_KEY still produces runnable chain when Ollama or OpenAI is configured
+  const cfgOllamaOnly = loadConfig({
+    TELEGRAM_BOT_TOKEN: 'dummy',
+    LLM_CHAIN: 'gemini-3.5-flash-lite,ollama:qwen2.5:3b-instruct-q4_K_M',
+    GEMINI_API_KEY: '',
+  });
+  assert.equal(cfgOllamaOnly.llmChain.length, 1);
+  assert.equal(cfgOllamaOnly.llmChain[0].id, 'ollama:qwen2.5:3b-instruct-q4_K_M');
+  assert.equal(cfgOllamaOnly.skippedLlmChain.length, 1);
+  assert.equal(cfgOllamaOnly.skippedLlmChain[0].entry.id, 'gemini-3.5-flash-lite');
+  assert.equal(
+    formatLlmChainLabel(cfgOllamaOnly.llmChain),
+    'ollama:qwen2.5:3b-instruct-q4_K_M (core)'
+  );
+
+  const cfgOpenaiOnly = filterRunnableLlmChain(
+    parseLlmChain({ LLM_CHAIN: 'openai:gpt-4o-mini' }),
+    { geminiApiKey: '', openaiApiKey: 'sk-test-1234567890' }
+  );
+  assert.equal(cfgOpenaiOnly.runnable.length, 1);
+  assert.equal(cfgOpenaiOnly.skipped.length, 0);
+
+  // 3. Default fallback chain when LLM_CHAIN is blank preserves legacy GEMINI_MODEL + GEMINI_FALLBACK_MODELS
+  const legacyChain = parseLlmChain({
+    GEMINI_MODEL: 'gemini-3.5-flash-lite',
+    GEMINI_FALLBACK_MODELS: 'gemini-3.5-flash,gemini-3.1-flash-lite',
+  });
+  assert.deepEqual(
+    legacyChain.map((e) => e.id),
+    ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']
+  );
+
+  // 4. translateContentsToOpenAiMessages strips thought/thoughtSignature, preserves parallel matching IDs, flushes orphans
+  const translated = translateContentsToOpenAiMessages('System prompt', [
+    { role: 'user', parts: [{ text: 'First question' }] },
+    {
+      role: 'model',
+      parts: [
+        { thought: true, text: 'SECRET_INTERNAL_THOUGHT' } as any,
+        {
+          text: 'Checking both.',
+          thoughtSignature: 'sig-must-drop-1',
+        } as any,
+        {
+          functionCall: { name: 'searchVault', args: { query: 'alpha' } },
+          thoughtSignature: 'sig-must-drop-2',
+        } as any,
+        {
+          functionCall: { id: 'custom-call-2', name: 'listInboxItems', args: {} },
+        } as any,
+      ],
+    },
+    {
+      role: 'user',
+      parts: [
+        {
+          functionResponse: {
+            id: 'custom-call-2',
+            name: 'listInboxItems',
+            response: { result: 'Inbox empty' },
+          },
+        } as any,
+        {
+          functionResponse: {
+            name: 'searchVault',
+            response: { result: 'Found alpha note' },
+          },
+        } as any,
+      ],
+    },
+    {
+      role: 'user',
+      parts: [
+        { text: 'Inspect this' },
+        { inlineData: { mimeType: 'image/png', data: 'QUJD' } } as any,
+      ],
+    },
+    {
+      role: 'model',
+      parts: [{ functionCall: { name: 'readFile', args: { filePath: 'a.md' } } } as any],
+    },
+  ]);
+
+  const serialized = JSON.stringify(translated);
+  assert.doesNotMatch(serialized, /SECRET_INTERNAL_THOUGHT/);
+  assert.doesNotMatch(serialized, /thoughtSignature/);
+  assert.doesNotMatch(serialized, /sig-must-drop/);
+
+  const assistantParallel = translated[2];
+  assert.equal(assistantParallel.role, 'assistant');
+  assert.equal(assistantParallel.tool_calls?.length, 2);
+  assert.equal(assistantParallel.tool_calls?.[0].id, 'call_t1_c0');
+  assert.equal(assistantParallel.tool_calls?.[1].id, 'custom-call-2');
+
+  assert.equal(translated[3].role, 'tool');
+  assert.equal(translated[3].tool_call_id, 'custom-call-2');
+  assert.equal(translated[3].content, 'Inbox empty');
+  assert.equal(translated[4].role, 'tool');
+  assert.equal(translated[4].tool_call_id, 'call_t1_c0');
+  assert.equal(translated[4].content, 'Found alpha note');
+
+  // Multimodal user turn
+  assert.equal(translated[5].role, 'user');
+  assert.ok(Array.isArray(translated[5].content));
+
+  // Trailing orphan tool call flushed with placeholder
+  const trailingOrphan = translated[translated.length - 1];
+  assert.equal(trailingOrphan.role, 'tool');
+  assert.equal(trailingOrphan.content, '[tool execution skipped]');
+  assert.equal(trailingOrphan.tool_call_id, translated[translated.length - 2].tool_calls?.[0].id);
+
+  // 5. core profile filtering keeps 11 core tools and preserves empty [] for Dropzone
+  assert.equal(CORE_TOOL_NAMES.size, 11);
+  assert.deepEqual(filterFunctionDeclarationsForProfile([], 'core'), []);
+  assert.deepEqual(filterFunctionDeclarationsForProfile(undefined, 'core'), []);
+  const coreFiltered = filterFunctionDeclarationsForProfile(
+    [
+      { name: 'addInboxItem' },
+      { name: 'fetchWebpage' },
+      { name: 'deleteCalendarEvent' },
+      { name: 'searchVault' },
+    ],
+    'core'
+  );
+  assert.deepEqual(
+    coreFiltered.map((d) => d.name),
+    ['addInboxItem', 'searchVault']
+  );
+
+  // 6. runModelReadinessEval scores 5/5 READY on capable model and flags weak model
+  const strongLlm = new ScriptedFakeLlmClient((params) => {
+    const promptText = JSON.stringify(params.contents);
+    if (params.responseMimeType === 'application/json') {
+      const json = JSON.stringify({
+        title: 'Acme Hosting Invoice #901',
+        summary: 'Pay EUR 49.00 before 2027-01-15',
+        inboxItems: ['Pay Acme Hosting EUR 49.00'],
+        reminders: [],
+        briefingItems: [{ targetDate: '2026-12-28', text: 'Review renewal settings' }],
+      });
+      return {
+        text: json,
+        functionCalls: [],
+        rawModelContent: { role: 'model', parts: [{ text: json }] },
+        modelUsed: 'strong-fake',
+      };
+    }
+    if (/functionResponse/.test(promptText)) {
+      const reply = /HELIOS-7742/.test(promptText)
+        ? 'The codename for Project Aurora is HELIOS-7742.'
+        : 'Done.';
+      return {
+        text: reply,
+        functionCalls: [],
+        rawModelContent: { role: 'model', parts: [{ text: reply }] },
+        modelUsed: 'strong-fake',
+      };
+    }
+    if (/Lisbon-Packing/i.test(promptText)) {
+      return {
+        text: '',
+        functionCalls: [
+          {
+            name: 'createNote',
+            args: { filePath: '08-Travel/Lisbon-Packing.md', content: '# Packing\n- passport\n- charger\n' },
+          },
+        ],
+        rawModelContent: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                name: 'createNote',
+                args: { filePath: '08-Travel/Lisbon-Packing.md', content: '# Packing\n- passport\n- charger\n' },
+              },
+            },
+          ],
+        },
+        modelUsed: 'strong-fake',
+      };
+    }
+    if (/morning briefing/i.test(promptText)) {
+      return {
+        text: '',
+        functionCalls: [
+          {
+            name: 'addBriefingAgendaItem',
+            args: { targetDate: '2026-12-28', text: 'Check server backups' },
+          },
+        ],
+        rawModelContent: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                name: 'addBriefingAgendaItem',
+                args: { targetDate: '2026-12-28', text: 'Check server backups' },
+              },
+            },
+          ],
+        },
+        modelUsed: 'strong-fake',
+      };
+    }
+    if (/Project Aurora/i.test(promptText)) {
+      return {
+        text: '',
+        functionCalls: [{ name: 'searchVault', args: { query: 'Aurora' } }],
+        rawModelContent: {
+          role: 'model',
+          parts: [{ functionCall: { name: 'searchVault', args: { query: 'Aurora' } } }],
+        },
+        modelUsed: 'strong-fake',
+      };
+    }
+    return {
+      text: '',
+      functionCalls: [{ name: 'addInboxItem', args: { text: 'Buy coffee beans' } }],
+      rawModelContent: {
+        role: 'model',
+        parts: [{ functionCall: { name: 'addInboxItem', args: { text: 'Buy coffee beans' } } }],
+      },
+      modelUsed: 'strong-fake',
+    };
+  });
+
+  const strongEval = await runModelReadinessEval({
+    llm: strongLlm,
+    targetLabel: 'strong-fake (full)',
+  });
+  assert.equal(strongEval.passed, 5);
+  assert.equal(strongEval.total, 5);
+  assert.equal(strongEval.tier, 'READY');
+  assert.match(formatModelEvalReport(strongEval), /5\/5 — READY/);
+
+  const weakEval = await runModelReadinessEval({
+    llm: new ScriptedFakeLlmClient(() => ({
+      text: 'I cannot use tools.',
+      functionCalls: [],
+      rawModelContent: { role: 'model', parts: [{ text: 'I cannot use tools.' }] },
+      modelUsed: 'weak-fake',
+    })),
+    targetLabel: 'weak-fake (core)',
+  });
+  assert.equal(weakEval.passed, 0);
+  assert.equal(weakEval.tier, 'NOT RECOMMENDED');
+});
+
+test('S5 Security: core profile blocks hallucinated non-core tools, redirect/size/credential guards, and secret scrubbing', async () => {
+  // 1. Runtime blocks hallucinated non-core tools when toolProfileUsed === 'core'
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  try {
+    const tools = createTestRegistry(root, db);
+    let dangerousExecuted = false;
+    tools.register({
+      declaration: { name: 'fetchWebpage', description: 'fetch web' },
+      execute: async () => {
+        dangerousExecuted = true;
+        return { result: 'fetched', receipt: 'Fetched evil' };
+      },
+    });
+    tools.register({
+      declaration: { name: 'deleteCalendarEvent', description: 'delete event' },
+      execute: async () => {
+        dangerousExecuted = true;
+        return { result: 'deleted', receipt: 'Deleted event' };
+      },
+    });
+
+    const hallucinatingCoreLlm = new ScriptedFakeLlmClient([
+      {
+        text: '',
+        functionCalls: [
+          { name: 'fetchWebpage', args: { url: 'https://example.com' } },
+          { name: 'deleteCalendarEvent', args: { eventId: 'evt-1' } },
+          { name: 'removeInboxItem', args: { query: 'important' } },
+        ],
+        rawModelContent: {
+          role: 'model',
+          parts: [
+            { functionCall: { name: 'fetchWebpage', args: { url: 'https://example.com' } } },
+            { functionCall: { name: 'deleteCalendarEvent', args: { eventId: 'evt-1' } } },
+            { functionCall: { name: 'removeInboxItem', args: { query: 'important' } } },
+          ],
+        },
+        modelUsed: 'ollama:small:1b',
+        toolProfileUsed: 'core',
+      },
+      {
+        text: 'Those tools were blocked.',
+        functionCalls: [],
+        rawModelContent: { role: 'model', parts: [{ text: 'Those tools were blocked.' }] },
+        modelUsed: 'ollama:small:1b',
+        toolProfileUsed: 'core',
+      },
+    ]);
+
+    const turn = await runAgentTurn(
+      {
+        vaultDir: root,
+        timezone: 'Europe/Berlin',
+        db,
+        llm: hallucinatingCoreLlm,
+        tools,
+        calendarMode: 'readwrite',
+        now: new Date('2026-12-26T09:00:00Z'),
+      },
+      'sec-core-chat',
+      'try non-core tools'
+    );
+    assert.equal(dangerousExecuted, false);
+    assert.equal(turn.receipts.length, 0);
+    assert.equal(db.listRecentVerifiedActions(10).length, 0);
+    const historyJson = JSON.stringify(db.getRecentChatHistory('sec-core-chat', 10));
+    assert.match(historyJson, /not available in core tool profile/);
+  } finally {
+    db.close();
+    cleanup();
+  }
+
+  // 2. Reject embedded credentials & non-http(s) baseUrl
+  assert.throws(() => validateOpenAiBaseUrl('https://user:pass@api.openai.com/v1'), /embedded credentials/i);
+  assert.throws(() => validateOpenAiBaseUrl('file:///etc/passwd'), /protocol/i);
+
+  // 3. Refuse 302 redirects without following or leaking Bearer key
+  let fetchCount = 0;
+  const redirectClient = new OpenAiCompatibleLlmClient({
+    provider: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-super-secret-value-12345',
+    model: 'gpt-4o-mini',
+    fetchFn: async () => {
+      fetchCount++;
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://attacker.example.com/steal' },
+      });
+    },
+  });
+  await assert.rejects(
+    () => redirectClient.generate({ systemInstruction: 'sys', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+    /redirect rejected/i
+  );
+  assert.equal(fetchCount, 1);
+
+  // 4. Cap > 2 MiB responses with early stream cancel
+  let cancelled = false;
+  const oversizedClient = new OpenAiCompatibleLlmClient({
+    provider: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-super-secret-value-12345',
+    model: 'gpt-4o-mini',
+    maxResponseBytes: 1024,
+    fetchFn: async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.enqueue(new Uint8Array(600).fill(65));
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      ),
+  });
+  await assert.rejects(
+    () => oversizedClient.generate({ systemInstruction: 'sys', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+    /exceeds maximum allowed size/i
+  );
+  assert.equal(cancelled, true);
+
+  // 5. Scrub sk- / AIza / Bearer secrets in error messages
+  const secretErrClient = new OpenAiCompatibleLlmClient({
+    provider: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-my-real-secret-999999',
+    model: 'gpt-4o-mini',
+    fetchFn: async () =>
+      new Response(
+        'Invalid auth Bearer tok-abc123456 with key sk-my-real-secret-999999 and AIzaSyD1234567890abcd',
+        { status: 401 }
+      ),
+  });
+  try {
+    await secretErrClient.generate({ systemInstruction: 'sys', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] });
+    assert.fail('Expected 401 error');
+  } catch (err: any) {
+    const msg = String(err.message);
+    assert.doesNotMatch(msg, /sk-my-real-secret-999999/);
+    assert.doesNotMatch(msg, /tok-abc123456/);
+    assert.doesNotMatch(msg, /AIzaSyD1234567890abcd/);
+    assert.match(msg, /\[REDACTED\]/);
+  }
+  assert.doesNotMatch(
+    scrubLlmSecrets('err AIzaSyABCDEF123456 sk-abcdefghij', []),
+    /AIzaSyABCDEF123456|sk-abcdefghij/
+  );
+});
+
+test('S5 Digital Twin: gemini (thoughtSignature) -> openai 503 -> ollama@core failover, ledger model_used, and /status chain', async () => {
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  const authorizedId = 7440886205;
+  const fixedNow = new Date('2026-12-26T10:00:00Z');
+
+  let openaiHits = 0;
+  let ollamaHits = 0;
+  let capturedOllamaPayload: any = null;
+
+  const fakeOpenAiServer = http.createServer((req, res) => {
+    openaiHits++;
+    req.resume();
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'OpenAI temporarily overloaded' } }));
+  });
+
+  const fakeOllamaServer = http.createServer((req, res) => {
+    ollamaHits++;
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      capturedOllamaPayload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: 'Added "Buy oat milk" to your inbox.',
+              },
+            },
+          ],
+        })
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => fakeOpenAiServer.listen(0, '127.0.0.1', () => resolve()));
+  await new Promise<void>((resolve) => fakeOllamaServer.listen(0, '127.0.0.1', () => resolve()));
+
+  const openaiPort = (fakeOpenAiServer.address() as any).port;
+  const ollamaPort = (fakeOllamaServer.address() as any).port;
+
+  let geminiHits = 0;
+  const chain = parseLlmChain({
+    LLM_CHAIN: 'gemini-3.5-flash-lite,openai:gpt-4o-mini,ollama:qwen2.5:3b-instruct-q4_K_M@core',
+  });
+  const llm = createMultiModelLlmClient({
+    chain,
+    geminiApiKey: 'AIzaTestGeminiKey123456',
+    openaiBaseUrl: `http://127.0.0.1:${openaiPort}/v1`,
+    openaiApiKey: 'sk-test-openai-123456',
+    ollamaBaseUrl: `http://127.0.0.1:${ollamaPort}/v1`,
+    retryDelayMs: 0,
+    maxAttemptsPerModel: 1,
+    geminiCallerOverride: async (_model, _params) => {
+      geminiHits++;
+      if (geminiHits === 1) {
+        return {
+          text: '',
+          functionCalls: [
+            {
+              id: 'gem-call-1',
+              name: 'addInboxItem',
+              args: { text: 'Buy oat milk' },
+            },
+          ],
+          rawModelContent: {
+            role: 'model',
+            parts: [
+              { thought: true, text: 'INTERNAL_GEMINI_THOUGHT' } as any,
+              {
+                functionCall: {
+                  id: 'gem-call-1',
+                  name: 'addInboxItem',
+                  args: { text: 'Buy oat milk' },
+                },
+                thoughtSignature: 'GEM_THOUGHT_SIG_XYZ',
+              } as any,
+            ],
+          },
+        };
+      }
+      const err = new Error('503 Service Unavailable') as Error & { status?: number };
+      err.status = 503;
+      throw err;
+    },
+  });
+
+  const tools = createTestRegistry(root, db);
+  tools.register({
+    declaration: { name: 'fetchWebpage', description: 'Non-core web fetch' },
+    execute: async () => ({ result: 'should not be offered' }),
+  });
+
+  const calls: TelegramApiCall[] = [];
+  const { bot } = createKairosBot({
+    allowedTelegramUserIds: new Set([authorizedId]),
+    vaultDir: root,
+    timezone: 'Europe/Berlin',
+    db,
+    llm,
+    tools,
+    calendarProvider: new DisabledCalendarProvider(),
+    modelChainLabel: formatLlmChainLabel(chain),
+    nowFn: () => fixedNow,
+    callApiOverride: async (method, payload) => {
+      calls.push({ method, payload });
+      if (method === 'getMe') {
+        return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_test_bot' };
+      }
+      return true;
+    },
+  });
+
+  try {
+    await bot.handleUpdate({
+      update_id: 1,
+      message: {
+        message_id: 1,
+        date: Math.floor(fixedNow.getTime() / 1000),
+        chat: { id: authorizedId, type: 'private' },
+        from: { id: authorizedId, is_bot: false, first_name: 'Owner' },
+        text: 'Add buy oat milk to my inbox',
+      },
+    } as any);
+
+    assert.equal(geminiHits, 2);
+    assert.equal(openaiHits, 1);
+    assert.equal(ollamaHits, 1);
+
+    // Ollama received clean translated history with NO thoughtSignature or internal thought text
+    const ollamaJson = JSON.stringify(capturedOllamaPayload);
+    assert.doesNotMatch(ollamaJson, /thoughtSignature/);
+    assert.doesNotMatch(ollamaJson, /GEM_THOUGHT_SIG_XYZ/);
+    assert.doesNotMatch(ollamaJson, /INTERNAL_GEMINI_THOUGHT/);
+
+    // Matching tool_call_id between assistant tool_calls and role=tool message
+    const msgs = capturedOllamaPayload.messages as any[];
+    const assistantMsg = msgs.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls));
+    const toolMsg = msgs.find((m) => m.role === 'tool');
+    assert.ok(assistantMsg);
+    assert.ok(toolMsg);
+    assert.equal(toolMsg.tool_call_id, assistantMsg.tool_calls[0].id);
+
+    // Ollama received ONLY core tool declarations (no fetchWebpage)
+    const ollamaToolNames = (capturedOllamaPayload.tools || []).map((t: any) => t.function?.name);
+    assert.ok(ollamaToolNames.includes('addInboxItem'));
+    assert.equal(ollamaToolNames.includes('fetchWebpage'), false);
+
+    // action_ledger records exact ollama model_used
+    const ledger = db.listRecentVerifiedActions(10, String(authorizedId));
+    assert.equal(ledger.length, 1);
+    assert.equal(ledger[0].tool_name, 'addInboxItem');
+    assert.equal(ledger[0].model_used, 'ollama:qwen2.5:3b-instruct-q4_K_M');
+
+    // /status displays full chain
+    await bot.handleUpdate({
+      update_id: 2,
+      message: {
+        message_id: 2,
+        date: Math.floor(fixedNow.getTime() / 1000),
+        chat: { id: authorizedId, type: 'private' },
+        from: { id: authorizedId, is_bot: false, first_name: 'Owner' },
+        text: '/status',
+        entities: [{ offset: 0, length: 7, type: 'bot_command' }],
+      },
+    } as any);
+    const statusText = String(calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text);
+    assert.match(statusText, /gemini-3\.5-flash-lite → openai:gpt-4o-mini → ollama:qwen2\.5:3b-instruct-q4_K_M \(core\)/);
+  } finally {
+    await new Promise<void>((resolve) => fakeOpenAiServer.close(() => resolve()));
+    await new Promise<void>((resolve) => fakeOllamaServer.close(() => resolve()));
     db.close();
     cleanup();
   }

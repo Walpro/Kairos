@@ -8,14 +8,15 @@
 ## Architecture Overview
 - **Runtime:** Node 24 (`node:24-slim`), TypeScript, Telegraf (Telegram), `@google/genai`, built-in `node:sqlite`, `googleapis` (optional Google Calendar).
 - **Source layout (`agent/src/`):**
-  - `config.ts` — Environment configuration, defaults & `parseCalendarBackend`.
+  - `config.ts` — Environment configuration, defaults, `parseCalendarBackend`, and `LLM_CHAIN` resolution.
   - `security.ts` — Telegram sender allowlist, `safeVaultPath`, SSRF URL validation, `safeFetchWebpage`.
   - `db.ts` — `KairosDb` (`node:sqlite` `DatabaseSync`) for reminders, briefing agenda, briefing runs, `action_ledger`, `pending_actions` (atomic 1-tap confirmations), capped chat history, dogfood telemetry, and KV state.
-  - `llm.ts` — `LlmClient` abstraction, `GeminiLlmClient` (retry + fallback chain, optional `responseMimeType`), and `ScriptedFakeLlmClient` for tests.
+  - `llm.ts` — Multi-model `LLM_CHAIN` router (`createMultiModelLlmClient`), `OpenAiCompatibleLlmClient` (OpenAI/Ollama), canonical `chat_turns` translator (`translateContentsToOpenAiMessages` stripping `thought`/`thoughtSignature`), `core`/`full` tool profiles, secret scrubbing (`scrubLlmSecrets`), legacy `ResilientLlmClient`/`createGeminiLlmClient`, and `ScriptedFakeLlmClient`.
+  - `evalModel.ts` — Non-destructive `npm run eval:model` readiness suite running 5 golden checks in `os.tmpdir()` + `:memory:` SQLite.
   - `google.ts` — Google Calendar v3 helpers (`buildCalendarEventResource`, OAuth verification, CRUD).
   - `providers/calendar/` — `CalendarProvider` interface, `DisabledCalendarProvider` (`none`), `GoogleCalendarProvider` (`google`), read-only `IcsCalendarProvider` (`ics.ts`: HTTPS-only DNS-pinned fetch, 5 MB cap, RRULE expansion, stale-cache fallback), and an upcoming `caldav` stub.
   - `tools/` — Tool registry (`index.ts`) and domain tool modules (`vaultTools.ts`, `stateTools.ts`, `calendarTools.ts`, `webTools.ts`).
-  - `runtime.ts` — Shared agent turn loop (`runAgentTurn`), `stripSpoofedReceipts`, `action_ledger` recording, and deterministic receipt footer.
+  - `runtime.ts` — Shared agent turn loop (`runAgentTurn`), `core` tool-profile execution guard, `stripSpoofedReceipts`, `action_ledger` recording, and deterministic receipt footer.
   - `briefing.ts` — Deterministic context gathering (provider-aware calendar + backup scope badge), LLM synthesis, and outage-proof fallback briefing.
   - `dropzone.ts` — Zero-tool (`functionDeclarations: []`) untrusted PDF/photo/voice/forward extraction, strict proposal sanitization, proposal card formatting, and atomic 1-tap `pending_actions` commit with disk snapshot rollback.
   - `userProfile.ts` — Portable `vault/USER.md` reader, 1-tap proposal sanitization, section-aware Markdown insertion, and atomic `up:` commit/rollback.

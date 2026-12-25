@@ -91,12 +91,12 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
 | **S2** | Read-only `.ics` calendar provider (comma-separated feeds, RRULE expansion, dedicated fetch limit + cache) | 0.5 d | ✅ **DONE** |
 | **S3** | Telegram Dropzone & 1-tap confirm loop (`pending_actions` table, PDF/photo/voice/forward, zero-tool extraction) | 0.5 d | ✅ **DONE** |
 | **S4** | Portable context (`USER.md` 1-tap proposals) & local/Tailscale MCP Server (read/write Vault, Inbox, Reminders, `action_ledger`) | 0.5 d | ✅ **DONE** |
-| **S5** | Multi-model router (`LLM_CHAIN`, canonical history translator, per-model tool profile, `npm run eval:model`) | 0.5–1 d | ⬜ **NEXT** |
-| **S6** | Forward-to-Kairos read-only `IMAP` adapter (zero `SMTP`, UID watermark, reuses `S3` pipeline) | 0.5 d | ⬜ |
+| **S5** | Multi-model router (`LLM_CHAIN`, canonical history translator, per-model tool profile, `npm run eval:model`) | 0.5–1 d | ✅ **DONE** |
+| **S6** | Forward-to-Kairos read-only `IMAP` adapter (zero `SMTP`, UID watermark, reuses `S3` pipeline) | 0.5 d | ⬜ **NEXT** |
 | **S7** | Optional two-way `CalDAV` provider (`tsdav` — defer if `.ics` + reminders suffice in dogfooding) | 0.5 d | ⬜ |
 | **S8** | 5-minute OSS onboarding (`npm run setup`, `vault.example/`, prototype cleanup, launch README) | 0.5 d | ⬜ |
 
-### Completed Slice Acceptance Criteria (`S0`–`S4`)
+### Completed Slice Acceptance Criteria (`S0`–`S5`)
 - **S0 — Hermetic Harness:**
   - *Given* an agent tries to read `.env` or write inside live `vault/`, *when* `pre_tool_guard.py` runs, *then* it emits `{"decision": "deny"}`.
   - *Given* `docker-compose.yml` contains any `0.0.0.0` or bare port mapping, *when* `verify.sh` runs, *then* it fails closed.
@@ -122,10 +122,15 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
   - *Given* a new self-hoster clones the repo, *when* they inspect `vault.example/`, *then* clean starter templates (`SOUL.example.md`, `USER.example.md`, `Inbox.example.md`, `Goals.example.md`) exist with zero personal data.
   - *Given* Antigravity, Claude Desktop, or Cursor connects to Kairos's MCP server, *when* it invokes authenticated tools over `127.0.0.1` or the Tailscale IP (zero `0.0.0.0` ports), *then* it can search/read/write the vault (via `safeVaultPath`), manage Inbox/reminders, read calendar events, and inspect `action_ledger`.
 
-### Next Slice Acceptance Criteria (`S5` — Multi-Model Router `LLM_CHAIN` & Model Readiness Eval)
-- *Given* `LLM_CHAIN` lists mixed vendors (e.g., `gemini:gemini-3.5-flash-lite,openai:anthropic/claude-sonnet-4.5,ollama:qwen2.5:3b-instruct-q4_K_M`), *when* the primary provider fails with a retryable error, *then* Kairos seamlessly fails over across vendors while preserving full tool-calling context via a vendor-neutral history translator (deterministic `tool_call_id`s, stripping Gemini `thoughtSignature` for non-Gemini targets).
-- *Given* `GEMINI_API_KEY` is empty while another provider in `LLM_CHAIN` (e.g. `OPENAI_API_KEY` or `ollama:`) is configured, *when* Kairos starts, *then* it boots cleanly instead of exiting on a missing Gemini key.
-- *Given* a model runs with `LLM_TOOL_PROFILE=core`, *when* declarations are sent, *then* only the trimmed core tool subset is exposed for small local models, and `npm run eval:model` scores any configured model against the golden behavioral suite.
+- **S5 — Multi-Model Router (`LLM_CHAIN`) & Model Readiness Eval:**
+  - *Given* `LLM_CHAIN` lists mixed vendors (e.g., `gemini-3.5-flash-lite,openai:gpt-4o-mini,ollama:qwen2.5:3b-instruct-q4_K_M@core`), *when* the primary provider fails with a retryable error, *then* Kairos seamlessly fails over across vendors while preserving full tool-calling context via a vendor-neutral history translator (deterministic `tool_call_id`s, stripping Gemini `thoughtSignature` and `{ thought: true }` parts for non-Gemini targets), recording `model_used` in `action_ledger`, and displaying the chain in `/status`.
+  - *Given* `GEMINI_API_KEY` is empty while another provider in `LLM_CHAIN` (e.g. `OPENAI_API_KEY` or `ollama:`) is configured, *when* Kairos starts, *then* it boots cleanly instead of exiting on a missing Gemini key.
+  - *Given* a model runs with `LLM_TOOL_PROFILE=core` or `@core`, *when* declarations are sent, *then* only the 11-tool core subset is exposed (and empty `[]` preserved for zero-tool Dropzone), hallucinated non-core calls are blocked at runtime with zero side effects/receipts, and `npm run eval:model` scores any configured model in an isolated temp/`:memory:` sandbox (`READY` 5/5, `USABLE AS FALLBACK` 4/5, `NOT RECOMMENDED` ≤3/5).
+
+### Next Slice Acceptance Criteria (`S6` — Forward-to-Kairos Read-Only `IMAP` Dropbox)
+- *Given* `IMAP_HOST`, `IMAP_USER`, and `IMAP_PASSWORD` are configured, *when* the read-only `IMAP` poller runs, *then* it fetches only new unseen messages above the persisted SQLite `UID` watermark (advancing the watermark only after safe persistence), supports TLS (`IMAP_TLS=true` default, allowing operator LAN/Tailscale hosts like Proton Bridge), and exposes zero `SMTP` send tools.
+- *Given* a forwarded email arrives (with plain text, HTML stripped safely, and/or allowed attachments like PDF/image), *when* Kairos ingests it, *then* it feeds the exact `S3` zero-tool (`functionDeclarations: []`) extractor with `<untrusted_dropzone_content source="email">` framing, persists a `pending_actions` card, and delivers `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons to the authorized primary Telegram chat.
+- *Given* `IMAP` is unconfigured or temporarily unreachable, *when* Kairos boots or runs `/status` / `/briefing`, *then* it degrades gracefully without crashing or leaking credentials in logs, and `/status` reports honest `IMAP` health/watermark state.
 
 ### Upcoming Slices (Rolling-Wave Outline)
 - **S3 (Telegram Dropzone):** SQLite `pending_actions` table + inline `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons surviving container restarts; zero-tool (`functionDeclarations: []`) structured extraction for PDFs, photos, voice notes, and forwarded messages; confirm-vs-ignore telemetry in `/status`.

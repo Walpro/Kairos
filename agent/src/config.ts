@@ -2,6 +2,14 @@ import * as dotenv from 'dotenv';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
+  filterRunnableLlmChain,
+  formatLlmChainLabel,
+  parseLlmChain,
+  parseToolProfile,
+  type LlmChainEntry,
+  type ToolProfile,
+} from './llm';
+import {
   parseCalendarBackend,
   parseIcsUrls,
   type CalendarBackendKind,
@@ -20,6 +28,15 @@ export interface AppConfig {
   geminiApiKey: string;
   primaryModel: string;
   fallbackModels: string[];
+  configuredLlmChain: LlmChainEntry[];
+  llmChain: LlmChainEntry[];
+  skippedLlmChain: Array<{ entry: LlmChainEntry; reason: string }>;
+  modelChainLabel: string;
+  llmToolProfile?: ToolProfile;
+  openaiBaseUrl: string;
+  openaiApiKey?: string;
+  ollamaBaseUrl: string;
+  ollamaApiKey?: string;
   timezone: string;
   vaultDir: string;
   stateDbPath: string;
@@ -57,6 +74,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         .filter((m) => m.length > 0 && m !== primaryModel)
     )
   );
+  const geminiApiKey = (env.GEMINI_API_KEY || '').trim();
+  const openaiApiKey = env.OPENAI_API_KEY?.trim() || undefined;
+  const ollamaApiKey = env.OLLAMA_API_KEY?.trim() || undefined;
+  const openaiBaseUrl = (env.OPENAI_BASE_URL || 'https://api.openai.com/v1').trim();
+  const ollamaBaseUrl = (env.OLLAMA_BASE_URL || 'http://host.docker.internal:11434/v1').trim();
+  const llmToolProfile = parseToolProfile(env.LLM_TOOL_PROFILE);
+  const configuredLlmChain = parseLlmChain(env);
+  const { runnable: llmChain, skipped: skippedLlmChain } = filterRunnableLlmChain(
+    configuredLlmChain,
+    { geminiApiKey, openaiApiKey }
+  );
+  const modelChainLabel = formatLlmChainLabel(llmChain);
 
   const healthPortRaw = Number(env.HEALTH_PORT || '8080');
   const healthPort = Number.isInteger(healthPortRaw) && healthPortRaw > 0 ? healthPortRaw : 8080;
@@ -75,9 +104,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   return {
     telegramBotToken: (env.TELEGRAM_BOT_TOKEN || '').trim(),
     allowedTelegramUserIds: parseAllowedUserIds(env.ALLOWED_TELEGRAM_USER_IDS),
-    geminiApiKey: (env.GEMINI_API_KEY || '').trim(),
+    geminiApiKey,
     primaryModel,
     fallbackModels,
+    configuredLlmChain,
+    llmChain,
+    skippedLlmChain,
+    modelChainLabel,
+    llmToolProfile,
+    openaiBaseUrl,
+    openaiApiKey,
+    ollamaBaseUrl,
+    ollamaApiKey,
     timezone: (env.TIMEZONE || 'Europe/Berlin').trim(),
     vaultDir: (env.VAULT_DIR || '/vault').trim(),
     stateDbPath: (env.STATE_DB_PATH || '/data/kairos.sqlite').trim(),

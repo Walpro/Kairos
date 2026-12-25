@@ -11,9 +11,15 @@ services:
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - ALLOWED_TELEGRAM_USER_IDS=${ALLOWED_TELEGRAM_USER_IDS}
       - TIMEZONE=${TIMEZONE:-Europe/Berlin}
-      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.5-flash-lite}
       - GEMINI_FALLBACK_MODELS=${GEMINI_FALLBACK_MODELS:-gemini-3.5-flash,gemini-3.1-flash-lite}
+      - LLM_CHAIN=${LLM_CHAIN:-}
+      - LLM_TOOL_PROFILE=${LLM_TOOL_PROFILE:-}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      - OLLAMA_API_KEY=${OLLAMA_API_KEY:-}
       - CALENDAR_BACKEND=${CALENDAR_BACKEND:-}
       - ICS_URLS=${ICS_URLS:-}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
@@ -25,6 +31,8 @@ services:
       - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
       - VAULT_DIR=/vault
       - STATE_DB_PATH=/data/kairos.sqlite
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:8787:8787"
       - "100.67.24.6:8787:8787"

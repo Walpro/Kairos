@@ -4,7 +4,7 @@ import * as cron from 'node-cron';
 import { createKairosBot } from './bot';
 import { loadConfig } from './config';
 import { KairosDb, type PendingActionRow } from './db';
-import { createGeminiLlmClient } from './llm';
+import { createMultiModelLlmClient } from './llm';
 import { createKairosMcpServer, isMcpTokenConfigured } from './mcp';
 import { createCalendarProvider } from './providers/calendar';
 import { ToolRegistry } from './tools';
@@ -14,8 +14,15 @@ import { createVaultTools, ensureInboxExists } from './tools/vaultTools';
 import { createWebTools } from './tools/webTools';
 
 const config = loadConfig();
-if (!config.telegramBotToken || !config.geminiApiKey) {
-  console.error('Missing required TELEGRAM_BOT_TOKEN or GEMINI_API_KEY in environment.');
+for (const skipped of config.skippedLlmChain) {
+  console.warn(
+    `[LLM] Skipping ${skipped.entry.id} (${skipped.entry.toolProfile}): ${skipped.reason}.`
+  );
+}
+if (!config.telegramBotToken || config.llmChain.length === 0) {
+  console.error(
+    'Missing required TELEGRAM_BOT_TOKEN or runnable LLM_CHAIN model (configure GEMINI_API_KEY, OPENAI_API_KEY, or ollama:<model>).'
+  );
   process.exit(1);
 }
 
@@ -38,10 +45,13 @@ if (migratedCount > 0) {
   console.log(`Migrated ${migratedCount} legacy reminder(s) from reminders.json into SQLite.`);
 }
 
-const llm = createGeminiLlmClient({
-  apiKey: config.geminiApiKey,
-  primaryModel: config.primaryModel,
-  fallbackModels: config.fallbackModels,
+const llm = createMultiModelLlmClient({
+  chain: config.llmChain,
+  geminiApiKey: config.geminiApiKey,
+  openaiBaseUrl: config.openaiBaseUrl,
+  openaiApiKey: config.openaiApiKey,
+  ollamaBaseUrl: config.ollamaBaseUrl,
+  ollamaApiKey: config.ollamaApiKey,
 });
 
 const calendarProvider = createCalendarProvider(config.calendarBackend, process.env, {
@@ -63,7 +73,7 @@ const mcpStatusLabel = mcpEnabled
   ? `✅ enabled (port ${config.mcpPort}, localhost/Tailscale)`
   : '⏸ disabled (set MCP_AUTH_TOKEN >= 16 chars in .env)';
 
-const modelChainLabel = `${config.primaryModel} → ${config.fallbackModels.join(' → ') || '(none)'}`;
+const modelChainLabel = config.modelChainLabel;
 let deliverUserProfileProposalFn: ((row: PendingActionRow) => Promise<void>) | undefined;
 
 const { bot, deliverMorningBriefingToChat, deliverUserProfileProposalToChat } = createKairosBot({
@@ -166,7 +176,7 @@ bot.launch().catch((err) => {
   process.exit(1);
 });
 console.log(
-  `Kairos v2 agent running (model=${config.primaryModel}, calendar=${calendarProvider.backend}, mcp=${mcpEnabled ? 'on' : 'off'}, tz=${config.timezone}).`
+  `Kairos v2 agent running (models=${config.modelChainLabel}, calendar=${calendarProvider.backend}, mcp=${mcpEnabled ? 'on' : 'off'}, tz=${config.timezone}).`
 );
 
 const shutdown = (signal: string) => {
