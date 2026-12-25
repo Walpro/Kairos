@@ -33,13 +33,18 @@ export function createCalendarTools(
         },
       },
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       const res = await provider.listEvents({
         maxResults: typeof args.maxResults === 'number' ? args.maxResults : 15,
         timeMinIso: typeof args.timeMinIso === 'string' ? args.timeMinIso : undefined,
         timeMaxIso: typeof args.timeMaxIso === 'string' ? args.timeMaxIso : undefined,
+        timezone: ctx.timezone,
+        now: ctx.now,
       });
-      return { result: res };
+      const safeRes = res.replace(/<\/?untrusted_calendar_content[^>]*>/gi, '');
+      return {
+        result: `<untrusted_calendar_content backend="${provider.backend}">\n${safeRes}\n</untrusted_calendar_content>`,
+      };
     },
   };
 

@@ -1,7 +1,11 @@
 import * as dotenv from 'dotenv';
 import * as fs from 'fs';
 import * as path from 'path';
-import { parseCalendarBackend, type CalendarBackendKind } from './providers/calendar';
+import {
+  parseCalendarBackend,
+  parseIcsUrls,
+  type CalendarBackendKind,
+} from './providers/calendar';
 
 const envPath = path.resolve(__dirname, '../../.env');
 if (fs.existsSync(envPath)) {
@@ -21,6 +25,7 @@ export interface AppConfig {
   stateDbPath: string;
   healthPort: number;
   calendarBackend: CalendarBackendKind;
+  icsUrls: string[];
   braveSearchApiKey?: string;
 }
 
@@ -64,6 +69,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     stateDbPath: (env.STATE_DB_PATH || '/data/kairos.sqlite').trim(),
     healthPort,
     calendarBackend: parseCalendarBackend(env.CALENDAR_BACKEND, env),
+    icsUrls: parseIcsUrls(env.ICS_URLS),
     braveSearchApiKey: env.BRAVE_SEARCH_API_KEY?.trim() || undefined,
   };
 }

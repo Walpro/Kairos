@@ -1,7 +1,10 @@
 import * as dns from 'dns';
 import * as fs from 'fs';
+import * as http from 'http';
+import * as https from 'https';
 import * as net from 'net';
 import * as path from 'path';
+import * as zlib from 'zlib';
 import * as cheerio from 'cheerio';
 import TurndownService from 'turndown';
 
@@ -110,6 +113,70 @@ function parseIpv4(ip: string): [number, number, number, number] | null {
   return nums as [number, number, number, number];
 }
 
+function isPrivateOrReservedIpv4Octets(a: number, b: number, c: number): boolean {
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT & Tailscale)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (Docker bridge / private)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (deprecated 6to4 relay)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function isEmbeddedIpv4Private(hi: number, lo: number): boolean {
+  const a = (hi >> 8) & 0xff;
+  const b = hi & 0xff;
+  const c = (lo >> 8) & 0xff;
+  return isPrivateOrReservedIpv4Octets(a, b, c);
+}
+
+function parseIpv6Hextets(stripped: string): number[] | null {
+  if (net.isIP(stripped) !== 6) return null;
+
+  const halves = stripped.split('::');
+  if (halves.length > 2) return null;
+
+  const parseSide = (side: string, allowIpv4Tail: boolean): number[] | null => {
+    if (!side) return [];
+    const parts = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part.includes('.')) {
+        if (!allowIpv4Tail || i !== parts.length - 1) return null;
+        const octets = parseIpv4(part);
+        if (!octets) return null;
+        out.push((octets[0] << 8) | octets[1]);
+        out.push((octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+        out.push(parseInt(part, 16));
+      }
+    }
+    return out;
+  };
+
+  if (halves.length === 1) {
+    const groups = parseSide(halves[0], true);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseSide(halves[0], false);
+  const right = parseSide(halves[1], true);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
 export function isPrivateOrReservedIp(ip: string): boolean {
   const normalized = ip.trim().toLowerCase();
   const ipVersion = net.isIP(normalized);
@@ -118,60 +185,87 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   if (ipVersion === 4) {
     const octets = parseIpv4(normalized);
     if (!octets) return true;
-    const [a, b] = octets;
-
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 10) return true; // 10.0.0.0/8
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT & Tailscale)
-    if (a === 127) return true; // 127.0.0.0/8 (loopback)
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (Docker bridge / private)
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16
-    if (a >= 224) return true; // Multicast & reserved
-    return false;
+    return isPrivateOrReservedIpv4Octets(octets[0], octets[1], octets[2]);
   }
 
-  // IPv6 handling
   const stripped = normalized.split('%')[0];
-  if (stripped === '::' || stripped === '::1') return true;
+  const h = parseIpv6Hextets(stripped);
+  if (!h || h.length !== 8) return true; // Fail closed
 
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
-  if (stripped.startsWith('::ffff:')) {
-    const tail = stripped.slice('::ffff:'.length);
-    if (net.isIP(tail) === 4) {
-      return isPrivateOrReservedIp(tail);
-    }
-    const hexParts = tail.split(':');
-    if (hexParts.length === 2 && /^[0-9a-f]{1,4}$/.test(hexParts[0]) && /^[0-9a-f]{1,4}$/.test(hexParts[1])) {
-      const hi = parseInt(hexParts[0], 16);
-      const lo = parseInt(hexParts[1], 16);
-      const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      return isPrivateOrReservedIp(ipv4);
-    }
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = h;
+
+  // ::/96 — unspecified (::), loopback (::1), uncompressed forms, IPv4-compatible (::127.0.0.1 / ::7f00:1)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    return true;
   }
 
-  // Expand first hextet to catch fc00::/7 (ULA) and fe80::/10 (link-local) and ff00::/8 (multicast)
-  const firstSegment = stripped.split(':')[0];
-  const firstVal = firstSegment ? parseInt(firstSegment, 16) : 0;
-  if (Number.isNaN(firstVal)) return true;
-  if ((firstVal & 0xfe00) === 0xfc00) return true; // fc00::/7
-  if ((firstVal & 0xffc0) === 0xfe80) return true; // fe80::/10
-  if ((firstVal & 0xff00) === 0xff00) return true; // ff00::/8
+  // ::ffff:0:0/96 — IPv4-mapped IPv6
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    return isEmbeddedIpv4Private(h6, h7);
+  }
+
+  // ::ffff:0:0:0/96 — IPv4-translated IPv6
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+    return isEmbeddedIpv4Private(h6, h7);
+  }
+
+  // 64:ff9b::/96 — NAT64 well-known prefix
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    return isEmbeddedIpv4Private(h6, h7);
+  }
+
+  // 64:ff9b:1::/48 — NAT64 local-use
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 1) {
+    return true;
+  }
+
+  // 100::/64 — discard-only
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) {
+    return true;
+  }
+
+  // 2001::/32 (Teredo), 2001:2::/48 (benchmark), 2001:db8::/32 (docs), 2001:10::/28 & 2001:20::/28 (ORCHID)
+  if (h0 === 0x2001) {
+    if (h1 === 0x0000) return true;
+    if (h1 === 0x0002 && h2 === 0) return true;
+    if (h1 === 0x0db8) return true;
+    if ((h1 & 0xfff0) === 0x0010 || (h1 & 0xfff0) === 0x0020) return true;
+  }
+
+  // 2002::/16 — 6to4 embedded IPv4
+  if (h0 === 0x2002) {
+    return isEmbeddedIpv4Private(h1, h2);
+  }
+
+  // 3fff::/20 — documentation (RFC 9637)
+  if (h0 === 0x3fff && (h1 & 0xf000) === 0x0000) {
+    return true;
+  }
+
+  if ((h0 & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA)
+  if ((h0 & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
+  if ((h0 & 0xffc0) === 0xfec0) return true; // fec0::/10 (deprecated site-local)
+  if ((h0 & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
 
   return false;
 }
 
 export type DnsLookupFn = (hostname: string) => Promise<string[]>;
 
+export interface ValidatedExternalTarget {
+  url: URL;
+  addresses: string[];
+}
+
 async function defaultDnsLookup(hostname: string): Promise<string[]> {
   const results = await dns.promises.lookup(hostname, { all: true, verbatim: true });
   return results.map((entry) => entry.address);
 }
 
-export async function validateExternalUrl(
+export async function resolveAndValidateExternalUrl(
   rawUrl: string,
   lookupFn: DnsLookupFn = defaultDnsLookup
-): Promise<URL> {
+): Promise<ValidatedExternalTarget> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -187,9 +281,9 @@ export async function validateExternalUrl(
     throw new Error('URLs with embedded credentials are not allowed');
   }
 
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (!hostname) {
-    throw new Error('URL hostname is missing');
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!hostname || hostname.includes('..')) {
+    throw new Error('URL hostname is missing or invalid');
   }
 
   if (BLOCKED_EXACT_HOSTNAMES.has(hostname)) {
@@ -207,7 +301,7 @@ export async function validateExternalUrl(
     if (isPrivateOrReservedIp(hostname)) {
       throw new Error(`Blocked private or reserved IP address: ${hostname}`);
     }
-    return parsed;
+    return { url: parsed, addresses: [hostname] };
   }
 
   // Reject single-label internal service names like "couchdb", "chromadb", "n8n"
@@ -226,51 +320,214 @@ export async function validateExternalUrl(
     }
   }
 
-  return parsed;
+  return { url: parsed, addresses: Array.from(new Set(addresses)) };
 }
 
-async function readResponseWithLimit(response: Response, maxBytes: number): Promise<string> {
-  const contentLength = Number(response.headers.get('content-length') || '0');
-  if (contentLength > maxBytes) {
-    throw new Error(`Response too large (${contentLength} bytes, limit ${maxBytes})`);
-  }
+export async function validateExternalUrl(
+  rawUrl: string,
+  lookupFn: DnsLookupFn = defaultDnsLookup
+): Promise<URL> {
+  const target = await resolveAndValidateExternalUrl(rawUrl, lookupFn);
+  return target.url;
+}
 
-  if (!response.body) {
-    return await response.text();
-  }
+export interface PinnedHttpGetOptions {
+  maxBytes: number;
+  signal: AbortSignal;
+  headers: Record<string, string>;
+  truncateOnLimit?: boolean;
+}
 
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+export interface PinnedHttpGetResponse {
+  status: number;
+  statusText: string;
+  headers: Record<string, string>;
+  body: string;
+}
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        break;
-      }
-      chunks.push(value);
+export async function pinnedHttpGet(
+  target: ValidatedExternalTarget,
+  opts: PinnedHttpGetOptions
+): Promise<PinnedHttpGetResponse> {
+  const isHttps = target.url.protocol === 'https:';
+  const transport = isHttps ? https : http;
+  const pinnedAddrs = target.addresses.map((address) => {
+    const clean = address.trim().split('%')[0];
+    return { address: clean, family: net.isIP(clean) === 6 ? 6 : 4 };
+  });
+
+  const pinnedLookup = (
+    _hostname: string,
+    lookupOpts: any,
+    callback: (...args: any[]) => void
+  ) => {
+    const cb = typeof lookupOpts === 'function' ? lookupOpts : callback;
+    const wantAll = typeof lookupOpts === 'object' && lookupOpts !== null && Boolean(lookupOpts.all);
+    if (pinnedAddrs.length === 0) {
+      cb(new Error('No validated DNS addresses available'));
+      return;
     }
+    if (wantAll) {
+      cb(null, pinnedAddrs);
+    } else {
+      cb(null, pinnedAddrs[0].address, pinnedAddrs[0].family);
+    }
+  };
+
+  const reqHeaders: Record<string, string> = { ...opts.headers };
+  if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'accept-encoding')) {
+    reqHeaders['Accept-Encoding'] = 'gzip, deflate';
   }
 
-  const combined = Buffer.concat(chunks.map((c) => Buffer.from(c)));
-  return combined.toString('utf8');
+  return new Promise<PinnedHttpGetResponse>((resolve, reject) => {
+    let settled = false;
+    const finishResolve = (val: PinnedHttpGetResponse) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const req = transport.request(
+      target.url,
+      {
+        method: 'GET',
+        headers: reqHeaders,
+        signal: opts.signal,
+        lookup: pinnedLookup as any,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const statusText = res.statusMessage ?? '';
+        const flatHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v === undefined) continue;
+          flatHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
+        }
+
+        if (status < 200 || status >= 300) {
+          res.destroy();
+          finishResolve({ status, statusText, headers: flatHeaders, body: '' });
+          return;
+        }
+
+        const clHeader = flatHeaders['content-length'];
+        if (clHeader) {
+          const contentLength = Number(clHeader);
+          if (Number.isFinite(contentLength) && contentLength > opts.maxBytes) {
+            res.destroy();
+            finishReject(new Error(`Response exceeds maximum size (${opts.maxBytes} bytes)`));
+            return;
+          }
+        }
+
+        const encoding = (flatHeaders['content-encoding'] || '').trim().toLowerCase();
+        let decodeStream: NodeJS.ReadableStream = res;
+        let decompressor: zlib.Gunzip | zlib.Inflate | null = null;
+        let wireBytes = 0;
+
+        if (encoding === 'gzip' || encoding === 'x-gzip' || encoding === 'deflate') {
+          res.on('data', (rawChunk: Buffer) => {
+            wireBytes += rawChunk.byteLength;
+            if (wireBytes > opts.maxBytes) {
+              decompressor?.destroy();
+              res.destroy();
+              if (!opts.truncateOnLimit) {
+                finishReject(new Error(`Response exceeds maximum size (${opts.maxBytes} bytes)`));
+              } else {
+                finishResolve({
+                  status,
+                  statusText,
+                  headers: flatHeaders,
+                  body: Buffer.concat(decodedChunks).toString('utf8').replace(/^\uFEFF/, ''),
+                });
+              }
+            }
+          });
+          decompressor = encoding === 'deflate' ? zlib.createInflate() : zlib.createGunzip();
+          res.on('error', (err) => {
+            decompressor?.destroy();
+            finishReject(err);
+          });
+          res.pipe(decompressor);
+          decodeStream = decompressor;
+        } else if (encoding && encoding !== 'identity') {
+          res.destroy();
+          finishReject(new Error('Unsupported content-encoding'));
+          return;
+        }
+
+        const decodedChunks: Buffer[] = [];
+        let decodedBytes = 0;
+
+        decodeStream.on('data', (chunk: Buffer | string) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (decodedBytes + buf.byteLength > opts.maxBytes) {
+            if (opts.truncateOnLimit) {
+              const room = opts.maxBytes - decodedBytes;
+              if (room > 0) {
+                decodedChunks.push(buf.subarray(0, room));
+              }
+              decompressor?.destroy();
+              res.destroy();
+              finishResolve({
+                status,
+                statusText,
+                headers: flatHeaders,
+                body: Buffer.concat(decodedChunks).toString('utf8').replace(/^\uFEFF/, ''),
+              });
+              return;
+            }
+            decompressor?.destroy();
+            res.destroy();
+            finishReject(new Error(`Response exceeds maximum size (${opts.maxBytes} bytes)`));
+            return;
+          }
+          decodedBytes += buf.byteLength;
+          decodedChunks.push(buf);
+        });
+
+        decodeStream.on('error', (err: Error) => {
+          res.destroy();
+          finishReject(err);
+        });
+
+        decodeStream.on('end', () => {
+          finishResolve({
+            status,
+            statusText,
+            headers: flatHeaders,
+            body: Buffer.concat(decodedChunks).toString('utf8').replace(/^\uFEFF/, ''),
+          });
+        });
+      }
+    );
+
+    req.on('error', (err: Error) => {
+      finishReject(err);
+    });
+
+    req.end();
+  });
 }
 
 export async function safeFetchWebpage(
   rawUrl: string,
   lookupFn: DnsLookupFn = defaultDnsLookup
 ): Promise<string> {
-  let currentUrl = await validateExternalUrl(rawUrl, lookupFn);
+  const signal = AbortSignal.timeout(10_000);
+  let target = await resolveAndValidateExternalUrl(rawUrl, lookupFn);
 
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
-    const response = await fetch(currentUrl.toString(), {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(10_000),
+    const response = await pinnedHttpGet(target, {
+      maxBytes: MAX_FETCH_BYTES,
+      signal,
+      truncateOnLimit: true,
       headers: {
         'User-Agent': 'KairosPersonalAssistant/2.0 (+https://localhost)',
         Accept: 'text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5',
@@ -278,24 +535,24 @@ export async function safeFetchWebpage(
     });
 
     if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
+      const location = response.headers['location'];
       if (!location) {
         throw new Error(`Redirect response (${response.status}) missing Location header`);
       }
       if (redirects === MAX_REDIRECTS) {
         throw new Error('Too many redirects');
       }
-      const nextRaw = new URL(location, currentUrl).toString();
-      currentUrl = await validateExternalUrl(nextRaw, lookupFn);
+      const nextRaw = new URL(location, target.url).toString();
+      target = await resolveAndValidateExternalUrl(nextRaw, lookupFn);
       continue;
     }
 
-    if (!response.ok) {
+    if (response.status < 200 || response.status >= 300) {
       throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
     }
 
-    const contentType = (response.headers.get('content-type') || '').toLowerCase();
-    const body = await readResponseWithLimit(response, MAX_FETCH_BYTES);
+    const contentType = (response.headers['content-type'] || '').toLowerCase();
+    const body = response.body;
 
     let markdown: string;
     if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
@@ -311,7 +568,7 @@ export async function safeFetchWebpage(
       markdown = markdown.slice(0, MAX_MARKDOWN_CHARS) + '\n\n[...truncated...]';
     }
 
-    return `<untrusted_web_content url="${currentUrl.toString()}">\n${markdown}\n</untrusted_web_content>`;
+    return `<untrusted_web_content url="${target.url.toString()}">\n${markdown}\n</untrusted_web_content>`;
   }
 
   throw new Error('Failed to fetch webpage');

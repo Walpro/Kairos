@@ -43,7 +43,10 @@ const llm = createGeminiLlmClient({
   fallbackModels: config.fallbackModels,
 });
 
-const calendarProvider = createCalendarProvider(config.calendarBackend);
+const calendarProvider = createCalendarProvider(config.calendarBackend, process.env, {
+  urls: config.icsUrls,
+  timezone: config.timezone,
+});
 console.log(`Calendar backend: ${calendarProvider.backend} (enabled=${calendarProvider.enabled}, readOnly=${calendarProvider.readOnly})`);
 
 const tools = new ToolRegistry();

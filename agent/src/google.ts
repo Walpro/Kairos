@@ -4,6 +4,8 @@ export interface ListCalendarOptions {
   maxResults?: number;
   timeMinIso?: string;
   timeMaxIso?: string;
+  timezone?: string;
+  now?: Date;
 }
 
 export interface CalendarEventInput {

@@ -10,6 +10,34 @@ import {
   type ListCalendarOptions,
   type UpdateCalendarEventInput,
 } from '../../google';
+import {
+  IcsCalendarProvider,
+  parseIcsUrls,
+  redactUrlSecretsInText,
+  type IcsCalendarProviderOptions,
+} from './ics';
+
+export {
+  IcsCalendarProvider,
+  MAX_ICS_FETCH_BYTES,
+  DEFAULT_ICS_CACHE_TTL_MS,
+  DEFAULT_ICS_FETCH_TIMEOUT_MS,
+  parseIcsUrls,
+  normalizeIcsUrlScheme,
+  redactIcsUrl,
+  redactUrlSecretsInText,
+  safeFetchIcsFeed,
+  parseIcsCalendar,
+  expandIcsCalendarEvents,
+  normalizeIcsTimezone,
+  zonedLocalToUtcMs,
+  type IcsCalendarProviderOptions,
+  type SafeFetchIcsOptions,
+  type ParsedIcsCalendar,
+  type ParsedIcsEvent,
+  type ExpandedIcsEvent,
+  type ExpandIcsOptions,
+} from './ics';
 
 export type CalendarBackendKind = 'none' | 'google' | 'ics' | 'caldav';
 
@@ -103,7 +131,7 @@ export class UnimplementedCalendarProvider implements CalendarProvider {
   readonly enabled = false;
   readonly readOnly = true;
 
-  constructor(backend: 'ics' | 'caldav') {
+  constructor(backend: 'caldav') {
     this.backend = backend;
   }
 
@@ -139,17 +167,21 @@ export function parseCalendarBackend(
     ) {
       return normalized;
     }
+    const safeRaw = redactUrlSecretsInText(raw.trim()).slice(0, 40);
     console.warn(
-      `[Config] Unknown CALENDAR_BACKEND="${raw.trim()}", falling back to "none".`
+      `[Config] Unknown CALENDAR_BACKEND="${safeRaw}", falling back to "none".`
     );
     return 'none';
   }
-  return hasGoogleCalendarConfig(env) ? 'google' : 'none';
+  if (hasGoogleCalendarConfig(env)) return 'google';
+  if (parseIcsUrls(env.ICS_URLS).length > 0) return 'ics';
+  return 'none';
 }
 
 export function createCalendarProvider(
   backend: CalendarBackendKind,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  opts: Omit<IcsCalendarProviderOptions, 'env'> = {}
 ): CalendarProvider {
   switch (backend) {
     case 'none':
@@ -157,6 +189,7 @@ export function createCalendarProvider(
     case 'google':
       return new GoogleCalendarProvider(env);
     case 'ics':
+      return new IcsCalendarProvider({ env, ...opts });
     case 'caldav':
       return new UnimplementedCalendarProvider(backend);
   }
