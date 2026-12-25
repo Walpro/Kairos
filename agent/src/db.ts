@@ -687,6 +687,16 @@ export class KairosDb {
     return row ?? null;
   }
 
+  listUndeliveredPendingActions(chatId: string, kind: string): PendingActionRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM pending_actions
+         WHERE chat_id = ? AND kind = ? AND status = 'pending' AND telegram_message_id IS NULL
+         ORDER BY id ASC`
+      )
+      .all(String(chatId), kind) as unknown as PendingActionRow[];
+  }
+
   resolvePendingActionAtomically<T>(
     input: {
       id: number;

@@ -3,8 +3,9 @@ import * as http from 'http';
 import * as cron from 'node-cron';
 import { createKairosBot } from './bot';
 import { loadConfig } from './config';
-import { KairosDb } from './db';
+import { KairosDb, type PendingActionRow } from './db';
 import { createGeminiLlmClient } from './llm';
+import { createKairosMcpServer, isMcpTokenConfigured } from './mcp';
 import { createCalendarProvider } from './providers/calendar';
 import { ToolRegistry } from './tools';
 import { createCalendarTools } from './tools/calendarTools';
@@ -51,14 +52,21 @@ console.log(`Calendar backend: ${calendarProvider.backend} (enabled=${calendarPr
 
 const tools = new ToolRegistry();
 tools.registerAll([
-  ...createVaultTools(config.vaultDir),
+  ...createVaultTools(config.vaultDir, { db }),
   ...createStateTools(db),
   ...createCalendarTools(calendarProvider),
   ...createWebTools(config.braveSearchApiKey),
 ]);
 
+const mcpEnabled = isMcpTokenConfigured(config.mcpAuthToken);
+const mcpStatusLabel = mcpEnabled
+  ? `✅ enabled (port ${config.mcpPort}, localhost/Tailscale)`
+  : '⏸ disabled (set MCP_AUTH_TOKEN >= 16 chars in .env)';
+
 const modelChainLabel = `${config.primaryModel} → ${config.fallbackModels.join(' → ') || '(none)'}`;
-const { bot, deliverMorningBriefingToChat } = createKairosBot({
+let deliverUserProfileProposalFn: ((row: PendingActionRow) => Promise<void>) | undefined;
+
+const { bot, deliverMorningBriefingToChat, deliverUserProfileProposalToChat } = createKairosBot({
   botToken: config.telegramBotToken,
   allowedTelegramUserIds: config.allowedTelegramUserIds,
   vaultDir: config.vaultDir,
@@ -68,7 +76,9 @@ const { bot, deliverMorningBriefingToChat } = createKairosBot({
   tools,
   calendarProvider,
   modelChainLabel,
+  mcpStatusLabel,
 });
+deliverUserProfileProposalFn = deliverUserProfileProposalToChat;
 
 // Morning Briefing Cron (07:00 local time)
 cron.schedule(
@@ -133,18 +143,37 @@ healthServer.listen(config.healthPort, '127.0.0.1', () => {
   console.log(`Health check server listening on 127.0.0.1:${config.healthPort}`);
 });
 
+const mcpServer = createKairosMcpServer({
+  authToken: config.mcpAuthToken,
+  vaultDir: config.vaultDir,
+  timezone: config.timezone,
+  db,
+  calendarProvider,
+  onUserProfileProposalCreated: async (row) => {
+    if (deliverUserProfileProposalFn) {
+      await deliverUserProfileProposalFn(row);
+    }
+  },
+});
+mcpServer.listen(config.mcpPort, config.mcpBindHost, () => {
+  console.log(
+    `Personal MCP server listening on ${config.mcpBindHost}:${config.mcpPort}/mcp (auth=${mcpEnabled ? 'enabled' : 'fail-closed-disabled'})`
+  );
+});
+
 bot.launch().catch((err) => {
   console.error('Fatal Telegraf launch error:', err);
   process.exit(1);
 });
 console.log(
-  `Kairos v2 agent running (model=${config.primaryModel}, calendar=${calendarProvider.backend}, tz=${config.timezone}).`
+  `Kairos v2 agent running (model=${config.primaryModel}, calendar=${calendarProvider.backend}, mcp=${mcpEnabled ? 'on' : 'off'}, tz=${config.timezone}).`
 );
 
 const shutdown = (signal: string) => {
   console.log(`Shutting down on ${signal}...`);
   bot.stop(signal);
   healthServer.close();
+  mcpServer.close();
   db.close();
 };
 process.once('SIGINT', () => shutdown('SIGINT'));

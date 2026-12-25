@@ -6,6 +6,7 @@ import type { CalendarProvider } from './providers/calendar';
 import type { LlmClient } from './llm';
 import { formatLocalDateTime, formatLocalYmd } from './tools';
 import { readOpenInboxItems } from './tools/vaultTools';
+import { readUserProfileMarkdown } from './userProfile';
 
 export interface BackupStatus {
   status: string;
@@ -255,6 +256,7 @@ Rules:
         : 'None'
     }`,
     `Goals (09-Goals/):\n${ctx.goalsSummary || 'None configured yet.'}`,
+    `User Profile (USER.md):\n${readUserProfileMarkdown(deps.vaultDir, 1_000) || 'None configured yet.'}`,
     `System Health:\n${formatBackupStatusLine(ctx.backupStatus)} | ${ctx.lastBriefingLine}`,
   ].join('\n\n');
 

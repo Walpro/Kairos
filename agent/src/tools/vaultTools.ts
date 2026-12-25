@@ -1,9 +1,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import type { KairosDb, PendingActionRow } from '../db';
 import { safeVaultPath } from '../security';
+import {
+  readUserProfileMarkdown,
+  sanitizeUserFactProposal,
+  userFactAlreadyExists,
+} from '../userProfile';
 import { formatLocalYmd, type KairosTool } from './index';
 
-const PROTECTED_WRITE_FILES = new Set(['SOUL.md']);
+const PROTECTED_WRITE_FILES = new Set(['soul.md', 'user.md', 'inbox.md', 'reminders.json']);
 
 interface VaultChunk {
   relPath: string;
@@ -29,16 +35,60 @@ export function readOpenInboxItems(vaultDir: string): string[] {
 }
 
 function normalizeRelativeMdPath(rawPath: string): string {
-  const trimmed = rawPath.trim().replace(/^\/+/, '');
+  const trimmed = rawPath.trim();
   if (!trimmed) throw new Error('filePath is required');
-  return trimmed.endsWith('.md') ? trimmed : `${trimmed}.md`;
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.includes('\\') ||
+    /[\x00-\x1F\x7F\u0085\u2028\u2029\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFE0E\uFE0F\uFEFF]/.test(
+      trimmed
+    ) ||
+    /verified\s+actions/i.test(trimmed)
+  ) {
+    throw new Error('Invalid vault file path');
+  }
+  const posixNorm = path.posix.normalize(trimmed);
+  if (
+    !posixNorm ||
+    posixNorm === '.' ||
+    posixNorm.startsWith('/') ||
+    posixNorm.startsWith('../') ||
+    posixNorm === '..'
+  ) {
+    throw new Error('Path traversal blocked');
+  }
+  if (PROTECTED_WRITE_FILES.has(posixNorm.toLowerCase())) {
+    throw new Error(`${posixNorm} is protected and cannot be modified via direct note tools`);
+  }
+  return posixNorm.toLowerCase().endsWith('.md') ? posixNorm : `${posixNorm}.md`;
 }
 
 function assertWritableVaultFile(vaultDir: string, relPath: string): string {
   const resolved = safeVaultPath(vaultDir, relPath);
-  const relative = path.relative(path.resolve(vaultDir), resolved);
-  if (PROTECTED_WRITE_FILES.has(relative)) {
+  const resolvedRoot = path.resolve(vaultDir);
+  const relative = path.relative(resolvedRoot, resolved).replace(/\\/g, '/');
+  if (
+    !relative ||
+    relative.includes('\\') ||
+    relative.split('/').some((seg) => seg.startsWith('.')) ||
+    PROTECTED_WRITE_FILES.has(relative.toLowerCase())
+  ) {
     throw new Error(`${relative} is protected and cannot be modified via tools`);
+  }
+  if (fs.existsSync(resolvedRoot) && fs.existsSync(resolved)) {
+    const realRoot = fs.realpathSync(resolvedRoot);
+    const realTarget = fs.realpathSync(resolved);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      throw new Error('Symlink traversal blocked');
+    }
+    const realRel = path.relative(realRoot, realTarget).replace(/\\/g, '/');
+    if (
+      !realRel ||
+      realRel.split('/').some((seg) => seg.startsWith('.')) ||
+      PROTECTED_WRITE_FILES.has(realRel.toLowerCase())
+    ) {
+      throw new Error(`${realRel} is protected and cannot be modified via tools`);
+    }
   }
   return resolved;
 }
@@ -169,8 +219,16 @@ function findMatchingTaskIndices(lines: string[], matchText: string, openOnly: b
   return [...exactIndices, ...candidateIndices];
 }
 
-export function createVaultTools(vaultDir: string): KairosTool[] {
-  return [
+export interface CreateVaultToolsOptions {
+  db?: KairosDb;
+  onUserProfileProposalCreated?: (row: PendingActionRow) => Promise<void>;
+}
+
+export function createVaultTools(
+  vaultDir: string,
+  opts: CreateVaultToolsOptions = {}
+): KairosTool[] {
+  const tools: KairosTool[] = [
     {
       declaration: {
         name: 'listFiles',
@@ -473,5 +531,75 @@ export function createVaultTools(vaultDir: string): KairosTool[] {
         };
       },
     },
+    {
+      declaration: {
+        name: 'readUserProfile',
+        description: 'Read durable user profile facts and preferences from vault/USER.md.',
+        parametersJsonSchema: {
+          type: 'object',
+          properties: {},
+        },
+      },
+      execute: async () => {
+        const content = readUserProfileMarkdown(vaultDir);
+        return {
+          result: content || 'USER.md is empty or not created yet.',
+        };
+      },
+    },
   ];
+
+  if (opts.db) {
+    const db = opts.db;
+    tools.push({
+      declaration: {
+        name: 'proposeUserFact',
+        description:
+          'Propose a durable personal fact or preference to add to vault/USER.md. Queues a 1-tap Telegram approval card instead of writing directly — never claim USER.md was updated until approved.',
+        parametersJsonSchema: {
+          type: 'object',
+          properties: {
+            fact: {
+              type: 'string',
+              description: 'Short durable fact or preference (one sentence, max 240 chars).',
+            },
+            section: {
+              type: 'string',
+              description: 'Optional USER.md section heading (default: "Preferences & Facts").',
+            },
+          },
+          required: ['fact'],
+        },
+      },
+      execute: async (args, ctx) => {
+        const proposal = sanitizeUserFactProposal(args.fact, args.section);
+        if (!proposal) {
+          return { result: 'Error: Valid fact text is required.' };
+        }
+        const approvalChatId =
+          ctx.chatId && ctx.chatId !== 'mcp' ? ctx.chatId : db.getPrimaryChatId() || '';
+        if (!approvalChatId) {
+          return {
+            result:
+              'Error: No primary Telegram chat registered yet. Send /start to Kairos on Telegram first so 1-tap USER.md approvals can be delivered.',
+          };
+        }
+        if (userFactAlreadyExists(readUserProfileMarkdown(vaultDir, 32_000), proposal.fact)) {
+          return { result: 'Fact is already recorded in USER.md.' };
+        }
+        const row = db.createPendingAction({
+          chatId: approvalChatId,
+          kind: 'user_profile',
+          sourceKind: ctx.chatId === 'mcp' ? 'mcp' : 'chat',
+          payloadJson: JSON.stringify(proposal),
+          createdAtMs: ctx.now.getTime(),
+        });
+        return {
+          result: `Proposed USER.md update #${row.id} ([${proposal.section}] "${proposal.fact}"). Awaiting user 1-tap confirmation on Telegram — not written to USER.md yet.`,
+        };
+      },
+    });
+  }
+
+  return tools;
 }

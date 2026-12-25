@@ -24,6 +24,9 @@ export interface AppConfig {
   vaultDir: string;
   stateDbPath: string;
   healthPort: number;
+  mcpPort: number;
+  mcpBindHost: string;
+  mcpAuthToken?: string;
   calendarBackend: CalendarBackendKind;
   icsUrls: string[];
   braveSearchApiKey?: string;
@@ -58,6 +61,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const healthPortRaw = Number(env.HEALTH_PORT || '8080');
   const healthPort = Number.isInteger(healthPortRaw) && healthPortRaw > 0 ? healthPortRaw : 8080;
 
+  const mcpPortRaw = Number(env.MCP_PORT || '8787');
+  const mcpPort =
+    Number.isInteger(mcpPortRaw) && mcpPortRaw > 0 && mcpPortRaw <= 65535 ? mcpPortRaw : 8787;
+
+  const rawBind = (env.MCP_BIND_HOST || '127.0.0.1').trim();
+  const isTailscaleBind = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(rawBind);
+  const mcpBindHost =
+    rawBind === '127.0.0.1' || rawBind === '::1' || rawBind === '0.0.0.0' || isTailscaleBind
+      ? rawBind
+      : '127.0.0.1';
+
   return {
     telegramBotToken: (env.TELEGRAM_BOT_TOKEN || '').trim(),
     allowedTelegramUserIds: parseAllowedUserIds(env.ALLOWED_TELEGRAM_USER_IDS),
@@ -68,6 +82,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     vaultDir: (env.VAULT_DIR || '/vault').trim(),
     stateDbPath: (env.STATE_DB_PATH || '/data/kairos.sqlite').trim(),
     healthPort,
+    mcpPort,
+    mcpBindHost,
+    mcpAuthToken: env.MCP_AUTH_TOKEN?.trim() || undefined,
     calendarBackend: parseCalendarBackend(env.CALENDAR_BACKEND, env),
     icsUrls: parseIcsUrls(env.ICS_URLS),
     braveSearchApiKey: env.BRAVE_SEARCH_API_KEY?.trim() || undefined,

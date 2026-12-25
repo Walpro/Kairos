@@ -1,6 +1,6 @@
 import { Context, Markup, Telegraf } from 'telegraf';
 import { formatBackupStatusLine, readBackupStatus, runMorningBriefing } from './briefing';
-import type { KairosDb } from './db';
+import type { KairosDb, PendingActionRow } from './db';
 import {
   MAX_DROPZONE_FILE_BYTES,
   buildDropzoneCallbackData,
@@ -19,6 +19,13 @@ import { runAgentTurn, type CalendarModeHint } from './runtime';
 import { isAuthorizedTelegramUser } from './security';
 import { formatLocalDateTime, type ToolRegistry } from './tools';
 import { readOpenInboxItems } from './tools/vaultTools';
+import {
+  buildUserProfileCallbackData,
+  commitUserProfileDecision,
+  formatUserProfileProposalCard,
+  parseUserProfileCallbackData,
+  sanitizeUserFactProposal,
+} from './userProfile';
 
 export interface TelegramApiCall {
   method: string;
@@ -44,6 +51,7 @@ export interface CreateKairosBotDeps {
   tools: ToolRegistry;
   calendarProvider: CalendarProvider;
   modelChainLabel: string;
+  mcpStatusLabel?: string;
   startedAtMs?: number;
   nowFn?: () => Date;
   callApiOverride?: TelegramCallApiFn;
@@ -53,6 +61,7 @@ export interface CreateKairosBotDeps {
 export interface KairosBotHandle {
   bot: Telegraf;
   deliverMorningBriefingToChat: (targetChatId: string) => Promise<void>;
+  deliverUserProfileProposalToChat: (row: PendingActionRow) => Promise<void>;
 }
 
 export function splitTelegramMessage(text: string, maxLen: number = 4000): string[] {
@@ -229,6 +238,26 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     }
   }
 
+  async function deliverUserProfileProposalToChat(row: PendingActionRow): Promise<void> {
+    const raw = JSON.parse(row.payload_json);
+    const proposal = sanitizeUserFactProposal(raw?.fact, raw?.section);
+    if (!proposal) return;
+    const cardText = formatUserProfileProposalCard(row.id, proposal);
+    const keyboard = Markup.inlineKeyboard([
+      [
+        Markup.button.callback(
+          '✅ Save to USER.md',
+          buildUserProfileCallbackData('save', row.id)
+        ),
+        Markup.button.callback('🗑 Ignore', buildUserProfileCallbackData('ignore', row.id)),
+      ],
+    ]);
+    const sentMsg = await bot.telegram.sendMessage(row.chat_id, cardText, keyboard);
+    if (sentMsg?.message_id) {
+      deps.db.setPendingActionTelegramMessageId(row.id, sentMsg.message_id);
+    }
+  }
+
   const downloadFile: TelegramFileDownloader =
     deps.downloadFileOverride ??
     ((fileId) => defaultDownloadTelegramFile(bot, token, fileId, MAX_DROPZONE_FILE_BYTES));
@@ -377,6 +406,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
         `• Uptime: ${uptimeHours}h`,
         `• Models: ${deps.modelChainLabel}`,
         `• Calendar (${calStatus.backend}): ${deps.calendarProvider.formatStatusLine(calStatus)}`,
+        ...(deps.mcpStatusLabel ? [`• MCP server: ${deps.mcpStatusLabel}`] : []),
         `• Open Inbox items: ${openInboxCount}`,
         `• Pending reminders: ${pendingReminders}`,
         `• Pending briefing agenda: ${pendingAgenda}`,
@@ -437,6 +467,59 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
           : 'Got it — noted for improvement.'
         : 'Briefing run not found.'
     );
+  });
+
+  bot.action(/^up:(save|ignore):(\d+)$/, async (ctx) => {
+    const parsedCb = parseUserProfileCallbackData(String((ctx.callbackQuery as any)?.data || ''));
+    if (!parsedCb) {
+      await ctx.answerCbQuery('Invalid action.').catch(() => {});
+      return;
+    }
+    const { decision, pendingId } = parsedCb;
+    const rawChatId = ctx.chat?.id ?? (ctx.callbackQuery as any)?.message?.chat?.id;
+    const chatId = rawChatId !== undefined && rawChatId !== null ? String(rawChatId) : '';
+    if (!chatId) {
+      await ctx.answerCbQuery('Unable to verify chat.').catch(() => {});
+      return;
+    }
+
+    let res;
+    try {
+      res = commitUserProfileDecision(
+        {
+          db: deps.db,
+          vaultDir: deps.vaultDir,
+          now: nowFn(),
+        },
+        { pendingId, chatId, decision }
+      );
+    } catch (err: any) {
+      console.error(
+        `[USER.md] Commit error for pending #${pendingId}:`,
+        scrubBotToken(err?.message || String(err), token)
+      );
+      await ctx.answerCbQuery('Save failed — nothing was changed.').catch(() => {});
+      return;
+    }
+
+    if (res.outcome === 'not_found' || res.outcome === 'already_resolved') {
+      await ctx.answerCbQuery(res.message).catch(() => {});
+      return;
+    }
+
+    const toast = decision === 'save' ? 'Saved to USER.md!' : 'Discarded.';
+    await ctx.answerCbQuery(toast).catch((err) => {
+      console.warn('[USER.md] answerCbQuery warning:', scrubBotToken(err?.message || String(err), token));
+    });
+    await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
+    try {
+      await sendLongReply(ctx, res.replyText);
+    } catch (err: any) {
+      console.error(
+        `[USER.md] Failed sending commit reply for pending #${pendingId}:`,
+        scrubBotToken(err?.message || String(err), token)
+      );
+    }
   });
 
   bot.action(/^dz:(all|inbox|ignore):(\d+)$/, async (ctx) => {
@@ -708,6 +791,15 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
       );
 
       await sendLongReply(ctx, result.replyText);
+      const undeliveredProposals = deps.db.listUndeliveredPendingActions(chatId, 'user_profile');
+      for (const row of undeliveredProposals) {
+        await deliverUserProfileProposalToChat(row).catch((err) => {
+          console.error(
+            `[USER.md] Failed delivering proposal #${row.id}:`,
+            scrubBotToken(err?.message || String(err), token)
+          );
+        });
+      }
       console.log(
         `--- COMPLETE (model=${result.modelUsed}, hops=${result.hopCount}, receipts=${result.receipts.length}) ---`
       );
@@ -719,5 +811,5 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     }
   });
 
-  return { bot, deliverMorningBriefingToChat };
+  return { bot, deliverMorningBriefingToChat, deliverUserProfileProposalToChat };
 }
