@@ -4,6 +4,7 @@ services:
     build:
       context: ./agent
       dockerfile: Dockerfile
+    image: kairos-kairos-agent:local
     container_name: kairos-agent
     restart: unless-stopped
     environment:
@@ -13,6 +14,7 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.5-flash-lite}
       - GEMINI_FALLBACK_MODELS=${GEMINI_FALLBACK_MODELS:-gemini-3.5-flash,gemini-3.1-flash-lite}
+      - CALENDAR_BACKEND=${CALENDAR_BACKEND:-}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
       - GOOGLE_REFRESH_TOKEN=${GOOGLE_REFRESH_TOKEN}

@@ -2,12 +2,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { BriefingAgendaRow, KairosDb, ReminderRow } from './db';
 import { listCalendarEvents } from './google';
+import type { CalendarProvider } from './providers/calendar';
 import type { LlmClient } from './llm';
 import { formatLocalDateTime, formatLocalYmd } from './tools';
 import { readOpenInboxItems } from './tools/vaultTools';
 
 export interface BackupStatus {
   status: string;
+  targetScope?: string;
   lastSuccessIso?: string;
   lastRunIso?: string;
   ageHours?: number;
@@ -33,6 +35,7 @@ export interface BriefingDeps {
   db: KairosDb;
   llm: LlmClient;
   now?: Date;
+  calendarProvider?: CalendarProvider;
   listCalendarFn?: (opts: { maxResults: number; timeMinIso: string; timeMaxIso: string }) => Promise<string>;
 }
 
@@ -58,13 +61,25 @@ export function readBackupStatus(vaultDir: string, now: Date = new Date()): Back
 }
 
 export function formatBackupStatusLine(status: BackupStatus): string {
-  if (status.status === 'ok' && status.ageHours !== undefined) {
-    const rounded = status.ageHours.toFixed(1);
-    const flag = status.ageHours > 26 ? '⚠️ STALE' : '✅';
-    return `${flag} Backup: OK (${rounded}h ago)`;
+  const scopeLabel =
+    status.targetScope === 'local'
+      ? 'local-only'
+      : status.targetScope === 'offsite'
+        ? 'offsite'
+        : '';
+  if (status.status === 'ok') {
+    if (status.ageHours !== undefined) {
+      const rounded = status.ageHours.toFixed(1);
+      const flag = status.ageHours > 26 ? '⚠️ STALE' : '✅';
+      const scopePrefix = scopeLabel ? `${scopeLabel}, ` : '';
+      return `${flag} Backup: OK (${scopePrefix}${rounded}h ago)`;
+    }
+    const suffix = scopeLabel ? ` (${scopeLabel}, timestamp unknown)` : '';
+    return `✅ Backup: OK${suffix}`;
   }
   if (status.status === 'error') {
-    return `⚠️ Backup: FAILED (${status.message || 'check /var/log/kairos_backup.log'})`;
+    const scopeSuffix = status.targetScope ? ` [${status.targetScope}]` : '';
+    return `⚠️ Backup: FAILED${scopeSuffix} (${status.message || 'check /var/log/kairos_backup.log'})`;
   }
   return `ℹ️ Backup: ${status.message || 'status unknown'}`;
 }
@@ -103,12 +118,28 @@ export async function gatherBriefingContext(deps: BriefingDeps): Promise<Briefin
   const localDateHeader = formatLocalDateTime(now, deps.timezone);
 
   // Calendar events for the next ~48 hours (covers today & tomorrow reliably across DST)
-  const listCal = deps.listCalendarFn ?? listCalendarEvents;
   let calendarSummary = 'Calendar unavailable.';
   try {
     const timeMinIso = new Date(now.getTime() - 2 * 3_600_000).toISOString();
     const timeMaxIso = new Date(now.getTime() + 48 * 3_600_000).toISOString();
-    calendarSummary = await listCal({ maxResults: 20, timeMinIso, timeMaxIso });
+    if (deps.listCalendarFn) {
+      calendarSummary = await deps.listCalendarFn({ maxResults: 20, timeMinIso, timeMaxIso });
+    } else if (deps.calendarProvider) {
+      if (!deps.calendarProvider.enabled) {
+        calendarSummary =
+          deps.calendarProvider.backend === 'none'
+            ? 'Calendar disabled (CALENDAR_BACKEND=none).'
+            : await deps.calendarProvider.listEvents({ maxResults: 20, timeMinIso, timeMaxIso });
+      } else {
+        calendarSummary = await deps.calendarProvider.listEvents({
+          maxResults: 20,
+          timeMinIso,
+          timeMaxIso,
+        });
+      }
+    } else {
+      calendarSummary = await listCalendarEvents({ maxResults: 20, timeMinIso, timeMaxIso });
+    }
   } catch (err: any) {
     calendarSummary = `Error loading calendar: ${err?.message || String(err)}`;
   }

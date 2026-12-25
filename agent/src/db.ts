@@ -34,6 +34,27 @@ export interface BriefingRunRow {
   created_at: number;
 }
 
+export type ActionSurface = 'telegram' | 'confirm_card' | 'mcp' | 'cron';
+
+export interface ActionLedgerRow {
+  id: number;
+  chat_id: string;
+  surface: string;
+  tool_name: string;
+  receipt: string;
+  model_used: string | null;
+  created_at: number;
+}
+
+function formatYmdInTimezone(date: Date, timezone: string): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
 interface ChatTurnRow {
   id: number;
   chat_id: string;
@@ -105,6 +126,17 @@ export class KairosDb {
         feedback TEXT,
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS action_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        surface TEXT NOT NULL DEFAULT 'telegram',
+        tool_name TEXT NOT NULL,
+        receipt TEXT NOT NULL,
+        model_used TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_action_ledger_created_at ON action_ledger (created_at);
     `);
   }
 
@@ -235,13 +267,18 @@ export class KairosDb {
     return parsed.slice(startIdx);
   }
 
-  appendChatTurns(chatId: string, turns: Content[], maxStoredPerChat: number = 60): void {
+  appendChatTurns(
+    chatId: string,
+    turns: Content[],
+    maxStoredPerChat: number = 60,
+    createdAtMs?: number
+  ): void {
     if (turns.length === 0) return;
     const stmt = this.db.prepare(
       `INSERT INTO chat_turns (chat_id, role, parts_json, created_at)
        VALUES (?, ?, ?, ?)`
     );
-    const now = Date.now();
+    const now = Math.round(createdAtMs ?? Date.now());
     for (const turn of turns) {
       if (!turn.role || !Array.isArray(turn.parts) || turn.parts.length === 0) continue;
       stmt.run(chatId, turn.role, JSON.stringify(turn.parts), now);
@@ -390,6 +427,7 @@ export class KairosDb {
     modelUsed?: string | null;
     fallbackUsed: boolean;
     error?: string | null;
+    createdAtMs?: number;
   }): number {
     const res = this.db
       .prepare(
@@ -403,7 +441,7 @@ export class KairosDb {
         input.modelUsed ?? null,
         input.fallbackUsed ? 1 : 0,
         input.error ?? null,
-        Date.now()
+        Math.round(input.createdAtMs ?? Date.now())
       );
     return Number(res.lastInsertRowid);
   }
@@ -426,5 +464,134 @@ export class KairosDb {
       .prepare('SELECT * FROM briefing_runs ORDER BY id DESC LIMIT 1')
       .get() as unknown as BriefingRunRow | undefined;
     return row ?? null;
+  }
+
+  recordVerifiedAction(input: {
+    chatId: string;
+    surface: ActionSurface;
+    toolName: string;
+    receipt: string;
+    modelUsed?: string | null;
+    createdAtMs?: number;
+  }): ActionLedgerRow {
+    const createdAt = Math.round(input.createdAtMs ?? Date.now());
+    const cleanReceipt = input.receipt.trim();
+    const res = this.db
+      .prepare(
+        `INSERT INTO action_ledger (chat_id, surface, tool_name, receipt, model_used, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        String(input.chatId),
+        input.surface,
+        input.toolName,
+        cleanReceipt,
+        input.modelUsed ?? null,
+        createdAt
+      );
+    return {
+      id: Number(res.lastInsertRowid),
+      chat_id: String(input.chatId),
+      surface: input.surface,
+      tool_name: input.toolName,
+      receipt: cleanReceipt,
+      model_used: input.modelUsed ?? null,
+      created_at: createdAt,
+    };
+  }
+
+  listRecentVerifiedActions(limit: number = 10, chatId?: string): ActionLedgerRow[] {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    if (chatId) {
+      return this.db
+        .prepare(
+          `SELECT * FROM action_ledger
+           WHERE chat_id = ?
+           ORDER BY id DESC
+           LIMIT ?`
+        )
+        .all(String(chatId), safeLimit) as unknown as ActionLedgerRow[];
+    }
+    return this.db
+      .prepare(
+        `SELECT * FROM action_ledger
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(safeLimit) as unknown as ActionLedgerRow[];
+  }
+
+  countVerifiedActionsSince(sinceMs: number): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM action_ledger WHERE created_at >= ?')
+      .get(Math.round(sinceMs)) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  countActiveUsefulDays(
+    windowDays: number,
+    now: Date = new Date(),
+    timezone: string = 'Europe/Berlin'
+  ): number {
+    const safeDays = Math.max(1, Math.floor(windowDays));
+    const sinceMs = now.getTime() - safeDays * 86_400_000;
+
+    // Build exact local YYYY-MM-DD allowlist for the trailing window (use UTC calendar date directly to avoid UTC+12..+14 shift)
+    const allowedDates = new Set<string>();
+    const todayYmd = formatYmdInTimezone(now, timezone);
+    const [ty, tm, td] = todayYmd.split('-').map(Number);
+    for (let offset = 0; offset < safeDays; offset++) {
+      const d = new Date(Date.UTC(ty, tm - 1, td - offset, 12, 0, 0));
+      allowedDates.add(d.toISOString().slice(0, 10));
+    }
+
+    const activeDates = new Set<string>();
+    const recordTs = (ts: number) => {
+      if (!Number.isFinite(ts)) return;
+      const ymd = formatYmdInTimezone(new Date(ts), timezone);
+      if (allowedDates.has(ymd)) {
+        activeDates.add(ymd);
+      }
+    };
+
+    const userTurnRows = this.db
+      .prepare(
+        `SELECT created_at, parts_json FROM chat_turns
+         WHERE role = 'user' AND created_at >= ?`
+      )
+      .all(Math.round(sinceMs)) as unknown as Array<{ created_at: number; parts_json: string }>;
+
+    for (const row of userTurnRows) {
+      try {
+        const parts = JSON.parse(row.parts_json);
+        const isToolResponse =
+          Array.isArray(parts) &&
+          parts.some((p) => p && typeof p === 'object' && 'functionResponse' in p);
+        if (!isToolResponse) {
+          recordTs(row.created_at);
+        }
+      } catch {
+        // Ignore malformed historical rows
+      }
+    }
+
+    const ledgerRows = this.db
+      .prepare('SELECT created_at FROM action_ledger WHERE created_at >= ?')
+      .all(Math.round(sinceMs)) as unknown as Array<{ created_at: number }>;
+    for (const row of ledgerRows) {
+      recordTs(row.created_at);
+    }
+
+    const upBriefingRows = this.db
+      .prepare(
+        `SELECT created_at FROM briefing_runs
+         WHERE feedback = 'up' AND created_at >= ?`
+      )
+      .all(Math.round(sinceMs)) as unknown as Array<{ created_at: number }>;
+    for (const row of upBriefingRows) {
+      recordTs(row.created_at);
+    }
+
+    return activeDates.size;
   }
 }

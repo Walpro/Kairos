@@ -1,0 +1,163 @@
+import {
+  createCalendarEvent,
+  deleteCalendarEvent,
+  formatCalendarAuthStatus,
+  hasGoogleCalendarConfig,
+  listCalendarEvents,
+  updateCalendarEvent,
+  verifyGoogleCalendarAuth,
+  type CalendarEventInput,
+  type ListCalendarOptions,
+  type UpdateCalendarEventInput,
+} from '../../google';
+
+export type CalendarBackendKind = 'none' | 'google' | 'ics' | 'caldav';
+
+export interface CalendarProviderStatus {
+  backend: CalendarBackendKind;
+  status: 'disabled' | 'ok' | 'missing' | 'error';
+  detail: string;
+  readOnly: boolean;
+}
+
+export interface CalendarProvider {
+  readonly backend: CalendarBackendKind;
+  readonly enabled: boolean;
+  readonly readOnly: boolean;
+  getStatus(): Promise<CalendarProviderStatus>;
+  formatStatusLine(status: CalendarProviderStatus): string;
+  listEvents(opts?: ListCalendarOptions | number): Promise<string>;
+  createEvent?(input: CalendarEventInput): Promise<string>;
+  updateEvent?(input: UpdateCalendarEventInput): Promise<string>;
+  deleteEvent?(eventId: string): Promise<string>;
+}
+
+export class DisabledCalendarProvider implements CalendarProvider {
+  readonly backend: CalendarBackendKind = 'none';
+  readonly enabled = false;
+  readonly readOnly = true;
+
+  async getStatus(): Promise<CalendarProviderStatus> {
+    return {
+      backend: 'none',
+      status: 'disabled',
+      detail: 'CALENDAR_BACKEND=none',
+      readOnly: true,
+    };
+  }
+
+  formatStatusLine(_status: CalendarProviderStatus): string {
+    return '⏸ disabled (CALENDAR_BACKEND=none)';
+  }
+
+  async listEvents(): Promise<string> {
+    return 'Calendar disabled (CALENDAR_BACKEND=none).';
+  }
+}
+
+export class GoogleCalendarProvider implements CalendarProvider {
+  readonly backend: CalendarBackendKind = 'google';
+  readonly enabled = true;
+  readonly readOnly = false;
+  private readonly env: NodeJS.ProcessEnv;
+
+  constructor(env: NodeJS.ProcessEnv = process.env) {
+    this.env = env;
+  }
+
+  async getStatus(): Promise<CalendarProviderStatus> {
+    const res = await verifyGoogleCalendarAuth(this.env);
+    return {
+      backend: 'google',
+      status: res.status,
+      detail: res.detail,
+      readOnly: false,
+    };
+  }
+
+  formatStatusLine(status: CalendarProviderStatus): string {
+    const mappedStatus =
+      status.status === 'ok' || status.status === 'missing' ? status.status : 'error';
+    return formatCalendarAuthStatus({ status: mappedStatus, detail: status.detail });
+  }
+
+  async listEvents(opts?: ListCalendarOptions | number): Promise<string> {
+    return listCalendarEvents(opts);
+  }
+
+  async createEvent(input: CalendarEventInput): Promise<string> {
+    return createCalendarEvent(input);
+  }
+
+  async updateEvent(input: UpdateCalendarEventInput): Promise<string> {
+    return updateCalendarEvent(input);
+  }
+
+  async deleteEvent(eventId: string): Promise<string> {
+    return deleteCalendarEvent(eventId);
+  }
+}
+
+export class UnimplementedCalendarProvider implements CalendarProvider {
+  readonly backend: CalendarBackendKind;
+  readonly enabled = false;
+  readonly readOnly = true;
+
+  constructor(backend: 'ics' | 'caldav') {
+    this.backend = backend;
+  }
+
+  async getStatus(): Promise<CalendarProviderStatus> {
+    return {
+      backend: this.backend,
+      status: 'missing',
+      detail: 'provider planned for upcoming slice',
+      readOnly: true,
+    };
+  }
+
+  formatStatusLine(status: CalendarProviderStatus): string {
+    return `⚠️ ${status.backend} (${status.detail})`;
+  }
+
+  async listEvents(): Promise<string> {
+    return `Calendar backend "${this.backend}" is not yet implemented.`;
+  }
+}
+
+export function parseCalendarBackend(
+  raw: string | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): CalendarBackendKind {
+  if (raw && raw.trim().length > 0) {
+    const normalized = raw.trim().toLowerCase();
+    if (
+      normalized === 'none' ||
+      normalized === 'google' ||
+      normalized === 'ics' ||
+      normalized === 'caldav'
+    ) {
+      return normalized;
+    }
+    console.warn(
+      `[Config] Unknown CALENDAR_BACKEND="${raw.trim()}", falling back to "none".`
+    );
+    return 'none';
+  }
+  return hasGoogleCalendarConfig(env) ? 'google' : 'none';
+}
+
+export function createCalendarProvider(
+  backend: CalendarBackendKind,
+  env: NodeJS.ProcessEnv = process.env
+): CalendarProvider {
+  switch (backend) {
+    case 'none':
+      return new DisabledCalendarProvider();
+    case 'google':
+      return new GoogleCalendarProvider(env);
+    case 'ics':
+    case 'caldav':
+      return new UnimplementedCalendarProvider(backend);
+  }
+}

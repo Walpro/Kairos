@@ -1,18 +1,15 @@
-import * as http from 'http';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as cron from 'node-cron';
-import { Markup, Telegraf } from 'telegraf';
-import { formatBackupStatusLine, readBackupStatus, runMorningBriefing } from './briefing';
+import { createKairosBot } from './bot';
 import { loadConfig } from './config';
 import { KairosDb } from './db';
-import { formatCalendarAuthStatus, verifyGoogleCalendarAuth } from './google';
 import { createGeminiLlmClient } from './llm';
-import { runAgentTurn } from './runtime';
-import { isAuthorizedTelegramUser } from './security';
+import { createCalendarProvider } from './providers/calendar';
 import { ToolRegistry } from './tools';
 import { createCalendarTools } from './tools/calendarTools';
 import { createStateTools } from './tools/stateTools';
-import { createVaultTools, ensureInboxExists, readOpenInboxItems } from './tools/vaultTools';
+import { createVaultTools, ensureInboxExists } from './tools/vaultTools';
 import { createWebTools } from './tools/webTools';
 
 const config = loadConfig();
@@ -46,183 +43,28 @@ const llm = createGeminiLlmClient({
   fallbackModels: config.fallbackModels,
 });
 
+const calendarProvider = createCalendarProvider(config.calendarBackend);
+console.log(`Calendar backend: ${calendarProvider.backend} (enabled=${calendarProvider.enabled}, readOnly=${calendarProvider.readOnly})`);
+
 const tools = new ToolRegistry();
 tools.registerAll([
   ...createVaultTools(config.vaultDir),
   ...createStateTools(db),
-  ...createCalendarTools(),
+  ...createCalendarTools(calendarProvider),
   ...createWebTools(config.braveSearchApiKey),
 ]);
 
-const bot = new Telegraf(config.telegramBotToken);
-const startedAtMs = Date.now();
-
-function splitTelegramMessage(text: string, maxLen: number = 4000): string[] {
-  if (text.length <= maxLen) return [text];
-  const chunks: string[] = [];
-  let remaining = text;
-  while (remaining.length > maxLen) {
-    let splitAt = remaining.lastIndexOf('\n', maxLen);
-    if (splitAt < maxLen / 2) splitAt = maxLen;
-    chunks.push(remaining.slice(0, splitAt).trim());
-    remaining = remaining.slice(splitAt).trim();
-  }
-  if (remaining) chunks.push(remaining);
-  return chunks;
-}
-
-async function sendLongReply(ctx: any, text: string, extra?: any): Promise<any> {
-  const chunks = splitTelegramMessage(text);
-  let lastMsg: any;
-  for (let i = 0; i < chunks.length; i++) {
-    const isLast = i === chunks.length - 1;
-    lastMsg = await ctx.reply(chunks[i], isLast ? extra : undefined);
-  }
-  return lastMsg;
-}
-
-async function deliverMorningBriefingToChat(targetChatId: string): Promise<void> {
-  const result = await runMorningBriefing({
-    vaultDir: config.vaultDir,
-    timezone: config.timezone,
-    db,
-    llm,
-  });
-
-  const keyboard = Markup.inlineKeyboard([
-    Markup.button.callback('👍 Useful', `briefing_fb:up:${result.runId}`),
-    Markup.button.callback('👎 Needs work', `briefing_fb:down:${result.runId}`),
-  ]);
-
-  const chunks = splitTelegramMessage(result.text);
-  let lastMsg: any;
-  for (let i = 0; i < chunks.length; i++) {
-    const isLast = i === chunks.length - 1;
-    lastMsg = await bot.telegram.sendMessage(targetChatId, chunks[i], isLast ? keyboard : undefined);
-  }
-  if (lastMsg?.message_id) {
-    db.setBriefingTelegramMessageId(result.runId, lastMsg.message_id);
-  }
-}
-
-// FIRST middleware: fail-closed Telegram user allowlist
-bot.use(async (ctx, next) => {
-  const userId = ctx.from?.id;
-  if (!isAuthorizedTelegramUser(userId, config.allowedTelegramUserIds)) {
-    console.warn(`[Security] Blocked unauthorized Telegram update from user ID: ${String(userId ?? 'unknown')}`);
-    return;
-  }
-  return next();
-});
-
-bot.start(async (ctx) => {
-  if (ctx.chat?.id) db.setPrimaryChatId(String(ctx.chat.id));
-  await ctx.reply(
-    'Kairos is online.\n\nCommands:\n• /briefing — Send today\'s morning briefing now\n• /status — System health & queue counts\n• /reset — Clear conversation memory\n• /help — Show this help'
-  );
-});
-
-bot.help(async (ctx) => {
-  await ctx.reply(
-    'Kairos Commands:\n• /briefing — Generate Morning Briefing on demand\n• /status — Check health, backups, reminders & Inbox\n• /reset — Clear recent chat history\n\nEvery write action appends a "✅ Verified Actions:" receipt footer.'
-  );
-});
-
-bot.command('status', async (ctx) => {
-  await ctx.sendChatAction('typing');
-  const uptimeHours = ((Date.now() - startedAtMs) / 3_600_000).toFixed(1);
-  const openInboxCount = readOpenInboxItems(config.vaultDir).length;
-  const pendingReminders = db.listPendingReminders().length;
-  const pendingAgenda = db.listAllPendingBriefingAgenda().length;
-  const backupLine = formatBackupStatusLine(readBackupStatus(config.vaultDir));
-  const calAuth = await verifyGoogleCalendarAuth();
-  const lastRun = db.getLastBriefingRun();
-  const briefingLine = lastRun
-    ? `${lastRun.run_date} — ${lastRun.status} (${lastRun.model_used || 'n/a'}${lastRun.feedback ? `, rated ${lastRun.feedback}` : ''})`
-    : 'No briefing runs recorded yet';
-
-  await ctx.reply(
-    [
-      '🛠 Kairos Status',
-      `• Uptime: ${uptimeHours}h`,
-      `• Models: ${config.primaryModel} → ${config.fallbackModels.join(' → ') || '(none)'}`,
-      `• Calendar OAuth: ${formatCalendarAuthStatus(calAuth)}`,
-      `• Open Inbox items: ${openInboxCount}`,
-      `• Pending reminders: ${pendingReminders}`,
-      `• Pending briefing agenda: ${pendingAgenda}`,
-      `• ${backupLine}`,
-      `• Last briefing: ${briefingLine}`,
-    ].join('\n')
-  );
-});
-
-bot.command('reset', async (ctx) => {
-  const chatId = String(ctx.chat?.id || '');
-  if (!chatId) return;
-  const deleted = db.clearChatHistory(chatId);
-  await ctx.reply(`Conversation history cleared (${deleted} stored turns removed).`);
-});
-
-bot.command('briefing', async (ctx) => {
-  const chatId = String(ctx.chat?.id || '');
-  if (!chatId) return;
-  db.setPrimaryChatId(chatId);
-  await ctx.sendChatAction('typing');
-  try {
-    await deliverMorningBriefingToChat(chatId);
-  } catch (err: any) {
-    console.error('[Briefing] Manual /briefing error:', err);
-    await ctx.reply(`Failed to send briefing: ${err?.message || String(err)}`);
-  }
-});
-
-bot.action(/^briefing_fb:(up|down):(\d+)$/, async (ctx) => {
-  const rating = ctx.match[1] as 'up' | 'down';
-  const runId = Number(ctx.match[2]);
-  const updated = db.setBriefingFeedback(runId, rating);
-  await ctx.answerCbQuery(
-    updated
-      ? rating === 'up'
-        ? 'Thanks! Marked useful.'
-        : 'Got it — noted for improvement.'
-      : 'Briefing run not found.'
-  );
-});
-
-bot.on('text', async (ctx) => {
-  const userText = ctx.message.text.trim();
-  if (!userText || userText.startsWith('/')) return;
-
-  const chatId = String(ctx.chat?.id || '');
-  if (!chatId) return;
-  db.setPrimaryChatId(chatId);
-
-  try {
-    console.log(`\n--- NEW MESSAGE (chat ${chatId}): ${userText} ---`);
-    await ctx.sendChatAction('typing');
-
-    const result = await runAgentTurn(
-      {
-        vaultDir: config.vaultDir,
-        timezone: config.timezone,
-        db,
-        llm,
-        tools,
-      },
-      chatId,
-      userText
-    );
-
-    await sendLongReply(ctx, result.replyText);
-    console.log(
-      `--- COMPLETE (model=${result.modelUsed}, hops=${result.hopCount}, receipts=${result.receipts.length}) ---`
-    );
-  } catch (err: any) {
-    console.error('Agent Turn Error:', err);
-    await ctx.reply(
-      `I hit an error while reaching the AI models (${err?.message || 'unknown error'}). No unverified actions were taken.`
-    );
-  }
+const modelChainLabel = `${config.primaryModel} → ${config.fallbackModels.join(' → ') || '(none)'}`;
+const { bot, deliverMorningBriefingToChat } = createKairosBot({
+  botToken: config.telegramBotToken,
+  allowedTelegramUserIds: config.allowedTelegramUserIds,
+  vaultDir: config.vaultDir,
+  timezone: config.timezone,
+  db,
+  llm,
+  tools,
+  calendarProvider,
+  modelChainLabel,
 });
 
 // Morning Briefing Cron (07:00 local time)
@@ -261,7 +103,7 @@ cron.schedule('* * * * *', async () => {
   }
 });
 
-// Local-only Health Check Server (does NOT call external Google APIs)
+// Local-only Health Check Server (does NOT call external APIs)
 const healthServer = http.createServer((req, res) => {
   if (req.url === '/health') {
     try {
@@ -292,7 +134,9 @@ bot.launch().catch((err) => {
   console.error('Fatal Telegraf launch error:', err);
   process.exit(1);
 });
-console.log(`Kairos v2 agent running (model=${config.primaryModel}, tz=${config.timezone}).`);
+console.log(
+  `Kairos v2 agent running (model=${config.primaryModel}, calendar=${calendarProvider.backend}, tz=${config.timezone}).`
+);
 
 const shutdown = (signal: string) => {
   console.log(`Shutting down on ${signal}...`);

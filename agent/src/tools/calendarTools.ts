@@ -1,48 +1,67 @@
 import {
-  createCalendarEvent,
-  deleteCalendarEvent,
-  listCalendarEvents,
-  updateCalendarEvent,
-} from '../google';
+  GoogleCalendarProvider,
+  type CalendarProvider,
+} from '../providers/calendar';
 import type { KairosTool } from './index';
 
-export function createCalendarTools(): KairosTool[] {
-  return [
-    {
-      declaration: {
-        name: 'listCalendarEvents',
-        description: 'List upcoming events from the user\'s Google Calendar.',
-        parametersJsonSchema: {
-          type: 'object',
-          properties: {
-            maxResults: {
-              type: 'number',
-              description: 'Maximum number of events to return (default 15).',
-            },
-            timeMinIso: {
-              type: 'string',
-              description: 'Optional ISO 8601 start bound (defaults to now).',
-            },
-            timeMaxIso: {
-              type: 'string',
-              description: 'Optional ISO 8601 end bound.',
-            },
+export function createCalendarTools(
+  provider: CalendarProvider = new GoogleCalendarProvider()
+): KairosTool[] {
+  if (!provider.enabled) {
+    return [];
+  }
+
+  const listTool: KairosTool = {
+    declaration: {
+      name: 'listCalendarEvents',
+      description: `List upcoming events from the user's ${provider.backend === 'google' ? 'Google ' : ''}Calendar.`,
+      parametersJsonSchema: {
+        type: 'object',
+        properties: {
+          maxResults: {
+            type: 'number',
+            description: 'Maximum number of events to return (default 15).',
+          },
+          timeMinIso: {
+            type: 'string',
+            description: 'Optional ISO 8601 start bound (defaults to now).',
+          },
+          timeMaxIso: {
+            type: 'string',
+            description: 'Optional ISO 8601 end bound.',
           },
         },
       },
-      execute: async (args) => {
-        const res = await listCalendarEvents({
-          maxResults: typeof args.maxResults === 'number' ? args.maxResults : 15,
-          timeMinIso: typeof args.timeMinIso === 'string' ? args.timeMinIso : undefined,
-          timeMaxIso: typeof args.timeMaxIso === 'string' ? args.timeMaxIso : undefined,
-        });
-        return { result: res };
-      },
     },
+    execute: async (args) => {
+      const res = await provider.listEvents({
+        maxResults: typeof args.maxResults === 'number' ? args.maxResults : 15,
+        timeMinIso: typeof args.timeMinIso === 'string' ? args.timeMinIso : undefined,
+        timeMaxIso: typeof args.timeMaxIso === 'string' ? args.timeMaxIso : undefined,
+      });
+      return { result: res };
+    },
+  };
+
+  if (
+    provider.readOnly ||
+    !provider.createEvent ||
+    !provider.updateEvent ||
+    !provider.deleteEvent
+  ) {
+    return [listTool];
+  }
+
+  const createEventFn = provider.createEvent.bind(provider);
+  const updateEventFn = provider.updateEvent.bind(provider);
+  const deleteEventFn = provider.deleteEvent.bind(provider);
+
+  return [
+    listTool,
     {
       declaration: {
         name: 'createCalendarEvent',
-        description: 'Create a Google Calendar event. Supports timed events, all-day events (allDayDate), annual/weekly recurrence (recurrenceRule like "FREQ=YEARLY"), and free/non-blocking events (transparency="transparent").',
+        description: `Create a ${provider.backend === 'google' ? 'Google ' : ''}Calendar event. Supports timed events, all-day events (allDayDate), annual/weekly recurrence (recurrenceRule like "FREQ=YEARLY"), and free/non-blocking events (transparency="transparent").`,
         parametersJsonSchema: {
           type: 'object',
           properties: {
@@ -70,7 +89,7 @@ export function createCalendarTools(): KairosTool[] {
         },
       },
       execute: async (args) => {
-        const res = await createCalendarEvent({
+        const res = await createEventFn({
           summary: String(args.summary || ''),
           startTimeIso: typeof args.startTimeIso === 'string' ? args.startTimeIso : undefined,
           endTimeIso: typeof args.endTimeIso === 'string' ? args.endTimeIso : undefined,
@@ -124,7 +143,7 @@ export function createCalendarTools(): KairosTool[] {
         },
       },
       execute: async (args) => {
-        const res = await updateCalendarEvent({
+        const res = await updateEventFn({
           eventId: String(args.eventId || ''),
           summary: typeof args.summary === 'string' ? args.summary : undefined,
           startTimeIso: typeof args.startTimeIso === 'string' ? args.startTimeIso : undefined,
@@ -161,7 +180,7 @@ export function createCalendarTools(): KairosTool[] {
       },
       execute: async (args) => {
         const eventId = String(args.eventId || '');
-        const res = await deleteCalendarEvent(eventId);
+        const res = await deleteEventFn(eventId);
         if (res.startsWith('Error:')) {
           return { result: res };
         }
