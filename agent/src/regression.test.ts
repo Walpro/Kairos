@@ -7,7 +7,12 @@ import type { Content } from '@google/genai';
 import { runMorningBriefing } from './briefing';
 import { parseAllowedUserIds } from './config';
 import { KairosDb } from './db';
-import { buildCalendarEventResource, extractOAuthCode } from './google';
+import {
+  buildCalendarEventResource,
+  extractOAuthCode,
+  formatCalendarAuthStatus,
+  verifyGoogleCalendarAuth,
+} from './google';
 import { ResilientLlmClient, ScriptedFakeLlmClient } from './llm';
 import { runAgentTurn } from './runtime';
 import { isAuthorizedTelegramUser, safeVaultPath, validateExternalUrl } from './security';
@@ -437,5 +442,24 @@ test('Google OAuth: extractOAuthCode parses callback URLs, query fragments, raw 
   assert.throws(
     () => extractOAuthCode('http://localhost:3000/oauth2callback?error=access_denied'),
     /access_denied/
+  );
+});
+
+test('Google OAuth: verifyGoogleCalendarAuth and formatCalendarAuthStatus report accurate status', async () => {
+  const missing = await verifyGoogleCalendarAuth({});
+  assert.equal(missing.status, 'missing');
+  assert.match(formatCalendarAuthStatus(missing), /missing/i);
+
+  assert.equal(
+    formatCalendarAuthStatus({ status: 'ok', detail: 'primary' }),
+    '✅ connected (primary)'
+  );
+  assert.match(
+    formatCalendarAuthStatus({ status: 'error', detail: 'invalid_grant' }),
+    /invalid_grant.*auth:google/
+  );
+  assert.equal(
+    formatCalendarAuthStatus({ status: 'error', detail: 'network timeout' }),
+    '❌ error (network timeout)'
   );
 });

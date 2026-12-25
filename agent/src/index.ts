@@ -5,7 +5,7 @@ import { Markup, Telegraf } from 'telegraf';
 import { formatBackupStatusLine, readBackupStatus, runMorningBriefing } from './briefing';
 import { loadConfig } from './config';
 import { KairosDb } from './db';
-import { hasGoogleCalendarConfig } from './google';
+import { formatCalendarAuthStatus, verifyGoogleCalendarAuth } from './google';
 import { createGeminiLlmClient } from './llm';
 import { runAgentTurn } from './runtime';
 import { isAuthorizedTelegramUser } from './security';
@@ -129,11 +129,13 @@ bot.help(async (ctx) => {
 });
 
 bot.command('status', async (ctx) => {
+  await ctx.sendChatAction('typing');
   const uptimeHours = ((Date.now() - startedAtMs) / 3_600_000).toFixed(1);
   const openInboxCount = readOpenInboxItems(config.vaultDir).length;
   const pendingReminders = db.listPendingReminders().length;
   const pendingAgenda = db.listAllPendingBriefingAgenda().length;
   const backupLine = formatBackupStatusLine(readBackupStatus(config.vaultDir));
+  const calAuth = await verifyGoogleCalendarAuth();
   const lastRun = db.getLastBriefingRun();
   const briefingLine = lastRun
     ? `${lastRun.run_date} — ${lastRun.status} (${lastRun.model_used || 'n/a'}${lastRun.feedback ? `, rated ${lastRun.feedback}` : ''})`
@@ -144,7 +146,7 @@ bot.command('status', async (ctx) => {
       '🛠 Kairos Status',
       `• Uptime: ${uptimeHours}h`,
       `• Models: ${config.primaryModel} → ${config.fallbackModels.join(' → ') || '(none)'}`,
-      `• Calendar OAuth: ${hasGoogleCalendarConfig() ? 'configured' : 'missing'}`,
+      `• Calendar OAuth: ${formatCalendarAuthStatus(calAuth)}`,
       `• Open Inbox items: ${openInboxCount}`,
       `• Pending reminders: ${pendingReminders}`,
       `• Pending briefing agenda: ${pendingAgenda}`,

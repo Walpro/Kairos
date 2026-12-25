@@ -148,6 +148,47 @@ export function hasGoogleCalendarConfig(env: NodeJS.ProcessEnv = process.env): b
   return Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.GOOGLE_REFRESH_TOKEN);
 }
 
+export interface CalendarAuthCheckResult {
+  status: 'ok' | 'missing' | 'error';
+  detail: string;
+}
+
+export async function verifyGoogleCalendarAuth(
+  env: NodeJS.ProcessEnv = process.env
+): Promise<CalendarAuthCheckResult> {
+  const clientId = env.GOOGLE_CLIENT_ID;
+  const clientSecret = env.GOOGLE_CLIENT_SECRET;
+  const refreshToken = env.GOOGLE_REFRESH_TOKEN;
+  const redirectUri = env.GOOGLE_REDIRECT_URI || DEFAULT_GOOGLE_REDIRECT_URI;
+
+  if (!clientId || !clientSecret || !refreshToken) {
+    return { status: 'missing', detail: 'credentials missing in .env' };
+  }
+
+  try {
+    const oauth2Client = new google.auth.OAuth2(clientId, clientSecret, redirectUri);
+    oauth2Client.setCredentials({ refresh_token: refreshToken });
+    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+    const res = await calendar.calendarList.get({ calendarId: 'primary' });
+    return { status: 'ok', detail: res.data.summary || 'primary' };
+  } catch (error: any) {
+    return { status: 'error', detail: error?.message || String(error) };
+  }
+}
+
+export function formatCalendarAuthStatus(check: CalendarAuthCheckResult): string {
+  if (check.status === 'ok') {
+    return `✅ connected (${check.detail})`;
+  }
+  if (check.status === 'missing') {
+    return `⚠️ missing (${check.detail})`;
+  }
+  if (/invalid_grant/i.test(check.detail)) {
+    return '❌ invalid_grant (expired/revoked — run "docker compose exec -it kairos-agent npm run auth:google", update .env, then "docker compose up -d kairos-agent")';
+  }
+  return `❌ error (${check.detail})`;
+}
+
 export async function listCalendarEvents(opts: ListCalendarOptions | number = {}): Promise<string> {
   const normalized: ListCalendarOptions =
     typeof opts === 'number' ? { maxResults: opts } : opts;
