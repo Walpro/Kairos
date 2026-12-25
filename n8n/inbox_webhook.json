@@ -1,0 +1,116 @@
+{
+  "name": "Kairos Universal Inbox Webhook",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "inbox",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "let data = $input.item.json.body || $input.item.json.query;\nlet output = { type: 'unknown', content: '' };\n\nif (data.url) {\n  output.type = 'url';\n  output.content = data.url;\n} else if (data.text) {\n  output.type = 'text';\n  output.content = data.text;\n} else if (data.audio) {\n  output.type = 'audio';\n  output.content = data.audio;\n}\n\nreturn output;"
+      },
+      "name": "Classify Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [450, 300]
+    },
+    {
+      "parameters": {
+        "dataType": "string",
+        "value1": "={{$json.type}}",
+        "rules": {
+          "rules": [
+            {
+              "value2": "text"
+            },
+            {
+              "value2": "url"
+            },
+            {
+              "value2": "audio"
+            }
+          ]
+        }
+      },
+      "name": "Switch by Type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 1,
+      "position": [650, 300]
+    },
+    {
+      "parameters": {
+        "fileOperation": "append",
+        "options": {},
+        "fileName": "/vault/Inbox.md",
+        "dataPropertyName": "formattedText"
+      },
+      "name": "Save Text to Vault",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [950, 150]
+    },
+    {
+      "parameters": {
+        "jsCode": "return { formattedText: `\\n- [ ] Saved via n8n: ${$json.content}` };"
+      },
+      "name": "Format Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [800, 150]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Classify Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Input": {
+      "main": [
+        [
+          {
+            "node": "Switch by Type",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch by Type": {
+      "main": [
+        [
+          {
+            "node": "Format Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Text": {
+      "main": [
+        [
+          {
+            "node": "Save Text to Vault",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

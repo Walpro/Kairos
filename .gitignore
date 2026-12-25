@@ -1,0 +1,13 @@
+# Secrets
+.env
+
+# Dependencies
+node_modules/
+agent/node_modules/
+agent/dist/
+
+# Private Vault Data
+vault/
+
+# Mac
+.DS_Store

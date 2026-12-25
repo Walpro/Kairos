@@ -1,0 +1,78 @@
+services:
+  # 1. Kairos Agent (Core)
+  kairos-agent:
+    build:
+      context: ./agent
+      dockerfile: Dockerfile
+    container_name: kairos-agent
+    restart: unless-stopped
+    environment:
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - ALLOWED_TELEGRAM_USER_IDS=${ALLOWED_TELEGRAM_USER_IDS}
+      - TIMEZONE=${TIMEZONE:-Europe/Berlin}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      - GEMINI_FALLBACK_MODELS=${GEMINI_FALLBACK_MODELS:-gemini-3.5-flash,gemini-3.1-flash-lite}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
+      - GOOGLE_REFRESH_TOKEN=${GOOGLE_REFRESH_TOKEN}
+      - BRAVE_SEARCH_API_KEY=${BRAVE_SEARCH_API_KEY:-}
+      - VAULT_DIR=/vault
+      - STATE_DB_PATH=/data/kairos.sqlite
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    volumes:
+      - ./vault:/vault
+      - kairos_state:/data
+
+  # 2. Observability (Uptime Kuma) — localhost + Tailscale only
+  uptime-kuma:
+    image: louislam/uptime-kuma:1
+    container_name: kairos-uptime
+    restart: unless-stopped
+    volumes:
+      - uptime_kuma_data:/app/data
+    ports:
+      - "127.0.0.1:3001:3001"
+      - "100.67.24.6:3001:3001"
+
+  # 3. Optional: CouchDB (Obsidian LiveSync) — opt-in via --profile optional
+  couchdb:
+    image: couchdb:3
+    container_name: kairos-couchdb
+    profiles: ["optional"]
+    restart: unless-stopped
+    environment:
+      - COUCHDB_USER=${COUCHDB_USER:-admin}
+      - COUCHDB_PASSWORD=${COUCHDB_PASSWORD}
+    ports:
+      - "127.0.0.1:5984:5984"
+      - "100.67.24.6:5984:5984"
+    volumes:
+      - couchdb_data:/opt/couchdb/data
+      - ./config/couchdb/local.ini:/opt/couchdb/etc/local.d/local.ini:ro
+
+  # 4. Optional: Automation Gateway (n8n) — opt-in via --profile optional
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: kairos-n8n
+    profiles: ["optional"]
+    restart: unless-stopped
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+    ports:
+      - "127.0.0.1:5678:5678"
+      - "100.67.24.6:5678:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./vault:/vault
+
+volumes:
+  kairos_state:
+  uptime_kuma_data:
+  couchdb_data:
+  n8n_data:
