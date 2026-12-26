@@ -597,10 +597,10 @@ export function extractEmailAddresses(rawHeaders: string[]): {
       }
       return ' ';
     });
-    const bareRe = /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
-    let m: RegExpExecArray | null;
-    while ((m = bareRe.exec(withoutMatchedAngles)) !== null) {
-      addAddr(m[1]);
+    for (const token of withoutMatchedAngles.split(/[\s,;()]+/)) {
+      if (token.includes('@')) {
+        addAddr(token);
+      }
     }
   }
 

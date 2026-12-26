@@ -1,0 +1,220 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Security Scans, Build & Air-Gapped Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Secret & git hygiene scan
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          allowed_templates = {".env.example", ".env.sample", ".env.template"}
+
+          tracked = subprocess.check_output(["git", "ls-files", "--cached"], text=True).splitlines()
+          bad_tracked = []
+          for f in tracked:
+              base = os.path.basename(f).lower()
+              if f.startswith("vault/") or f == "vault":
+                  bad_tracked.append(f)
+              elif (base == ".env" or base.startswith(".env.")) and base not in allowed_templates:
+                  bad_tracked.append(f)
+          if bad_tracked:
+              print("FAIL: Sensitive files tracked in git:", bad_tracked)
+              sys.exit(1)
+
+          patterns = [
+              ("Telegram bot token", re.compile(r"[0-9]{8,10}:AA[A-Za-z0-9_-]{33}")),
+              ("Google API key", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
+              ("Google OAuth client secret", re.compile(r"GOCSPX-[0-9A-Za-z_-]{20,}")),
+              ("Google OAuth refresh token", re.compile(r"1//[0-9A-Za-z_-]{40,}")),
+              ("AWS access key ID", re.compile(r"AKIA[0-9A-Z]{16}")),
+              ("Private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+          ]
+
+          for rel in tracked:
+              if not os.path.isfile(rel):
+                  continue
+              with open(rel, "r", encoding="utf-8", errors="ignore") as f:
+                  text = f.read()
+              for label, pat in patterns:
+                  if pat.search(text):
+                      print(f"FAIL: Potential leaked {label} detected in {rel}!")
+                      sys.exit(1)
+
+          print("OK: No tracked secrets or secret patterns found.")
+          PY
+
+      - name: docker-compose.yml zero-public-port scan
+        run: |
+          python3 - <<'PY'
+          import re, sys
+
+          TAILSCALE_HOST_RE = re.compile(
+              r"^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\."
+              r"(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\."
+              r"(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])$"
+          )
+
+          def is_allowed_binding(entry):
+              if "0.0.0.0" in entry or entry.startswith("[::]"):
+                  return False
+              if entry.startswith("127.0.0.1:"):
+                  return True
+              if ":" in entry:
+                  host = entry.split(":", 1)[0]
+                  if TAILSCALE_HOST_RE.match(host):
+                      return True
+              return False
+
+          def validate_compose_text(text, label="docker-compose.yml"):
+              in_ports = False
+              ports_indent = -1
+              checked = 0
+              for lineno, raw_line in enumerate(text.splitlines(), start=1):
+                  stripped = raw_line.strip()
+                  if not stripped or stripped.startswith("#"):
+                      continue
+                  indent = len(raw_line) - len(raw_line.lstrip(" "))
+                  if re.match(r"^network_mode\s*:\s*['\"]?host['\"]?\b", stripped):
+                      raise ValueError(f"network_mode: host forbidden at {label}:{lineno}")
+                  m_ports = re.match(r"^ports\s*:(.*)$", stripped)
+                  if m_ports:
+                      inline_val = m_ports.group(1).strip()
+                      if inline_val:
+                          if not (inline_val.startswith("[") and inline_val.endswith("]")):
+                              raise ValueError(f"Unsupported inline ports syntax at {label}:{lineno}: {inline_val}")
+                          inner = inline_val[1:-1].strip()
+                          if inner:
+                              for item in inner.split(","):
+                                  entry = item.strip().strip('"').strip("'")
+                                  if not is_allowed_binding(entry):
+                                      raise ValueError(f"Disallowed inline port binding at {label}:{lineno}: {entry}")
+                                  checked += 1
+                          in_ports = False
+                      else:
+                          in_ports = True
+                          ports_indent = indent
+                      continue
+                  if in_ports:
+                      if indent <= ports_indent and not stripped.startswith("-"):
+                          in_ports = False
+                          continue
+                      if stripped.startswith("-"):
+                          entry = stripped[1:].strip().strip('"').strip("'")
+                          if not is_allowed_binding(entry):
+                              raise ValueError(f"Port binding must be 127.0.0.1 or Tailscale 100.64.0.0/10 at {label}:{lineno}: {entry}")
+                          checked += 1
+              return checked
+
+          for bad_yaml in (
+              'services:\n  x:\n    ports: ["0.0.0.0:3000:3000"]\n',
+              'services:\n  x:\n    ports: ["3000:3000"]\n',
+              'services:\n  x:\n    ports: ["100.64.999.1:3000:3000"]\n',
+              'services:\n  x:\n    network_mode: host\n',
+          ):
+              try:
+                  validate_compose_text(bad_yaml, "selftest")
+                  print(f"FAIL: Scanner failed to reject bad compose snippet: {bad_yaml!r}")
+                  sys.exit(1)
+              except ValueError:
+                  pass
+
+          with open("docker-compose.yml", "r", encoding="utf-8") as f:
+              checked = validate_compose_text(f.read(), "docker-compose.yml")
+
+          print(f"OK: Verified {checked} port binding(s) are strictly localhost/Tailscale-only (+ self-tests passed).")
+          PY
+
+      - name: backup.sh stub smoke test
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, stat, subprocess, tempfile
+
+          with tempfile.TemporaryDirectory(prefix="kairos-backup-test-") as tmp:
+              proj = os.path.join(tmp, "proj")
+              os.makedirs(os.path.join(proj, "scripts"))
+              os.makedirs(os.path.join(proj, "vault"))
+              bin_dir = os.path.join(tmp, "bin")
+              os.makedirs(bin_dir)
+              args_log = os.path.join(tmp, "restic_args.txt")
+
+              shutil.copy2("scripts/backup.sh", os.path.join(proj, "scripts", "backup.sh"))
+              os.chmod(os.path.join(proj, "scripts", "backup.sh"), 0o755)
+              with open(os.path.join(proj, ".env"), "w", encoding="utf-8") as f:
+                  f.write("RESTIC_PASSWORD=test-only-dummy\nRESTIC_REPOSITORY=custom-local-repo\n")
+
+              fake_restic = os.path.join(bin_dir, "restic")
+              with open(fake_restic, "w", encoding="utf-8") as f:
+                  f.write(f'#!/bin/sh\necho "$@" >> "{args_log}"\nexit 0\n')
+              os.chmod(fake_restic, os.stat(fake_restic).st_mode | stat.S_IEXEC)
+
+              env = os.environ.copy()
+              env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+              cmd = (
+                  ["/bin/bash", os.path.join(proj, "scripts", "backup.sh")]
+                  if os.geteuid() == 0
+                  else ["sudo", "-n", "env", f"PATH={env['PATH']}", "/bin/bash", os.path.join(proj, "scripts", "backup.sh")]
+              )
+              subprocess.run(cmd, env=env, check=True, stdout=subprocess.DEVNULL)
+
+              with open(os.path.join(proj, "vault", ".backup_status.json"), "r", encoding="utf-8") as f:
+                  status = json.load(f)
+              assert status["status"] == "ok", status
+              assert status["targetScope"] == "local", status
+              assert "lastSuccessIso" in status, status
+
+              with open(args_log, "r", encoding="utf-8") as f:
+                  logged = f.read()
+              assert f"--exclude {os.path.realpath(proj)}/.env" in logged, logged
+              assert f"--exclude {os.path.realpath(proj)}/backups" in logged, logged
+              assert f"--exclude {os.path.realpath(os.path.join(proj, 'custom-local-repo'))}" in logged, logged
+          print("OK: backup.sh relative local scope, excludes, and atomic status JSON verified.")
+          PY
+
+      - name: Build kairos-agent Docker image
+        run: docker compose build kairos-agent
+
+      - name: Run hermetic air-gapped test suite
+        run: |
+          docker run --rm --network=none \
+            --tmpfs /tmp:rw,exec,nosuid,size=64m \
+            -e VAULT_DIR=/tmp/hermetic-unmounted-vault \
+            -e STATE_DB_PATH=:memory: \
+            kairos-kairos-agent:local npm test
+
+      - name: Smoke-test headless onboarding setup.sh
+        run: |
+          SETUP_TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$SETUP_TMPDIR"' EXIT
+          ./scripts/setup.sh --non-interactive --project-dir "$SETUP_TMPDIR" \
+            --bot-token "dummy-ci-bot-token" \
+            --allowed-users "123456789" \
+            --timezone "Europe/Berlin" \
+            --llm-chain "ollama:qwen2.5:3b-instruct-q4_K_M@core" \
+            --enable-mcp
+          MODE="$(stat -c '%a' "$SETUP_TMPDIR/.env")"
+          test "$MODE" = "600"
+          for rel in "SOUL.md" "USER.md" "Inbox.md" "09-Goals/Goals.md"; do
+            test -f "$SETUP_TMPDIR/vault/$rel"
+          done
+          echo "OK: setup.sh produced 0600 .env and 4 seeded vault templates."

@@ -378,12 +378,13 @@ export interface PinnedHttpGetResponse {
   body: string;
 }
 
-export function createPinnedLookup(addresses: string[]) {
+export function createPinnedLookup(addresses: string[], opts: { roundRobin?: boolean } = {}) {
   const pinnedAddrs = addresses
     .map((address) => address.trim().split('%')[0])
     .filter((clean) => net.isIP(clean) === 4 || net.isIP(clean) === 6)
     .map((clean) => ({ address: clean, family: net.isIP(clean) === 6 ? 6 : 4 }));
 
+  let addrIdx = 0;
   return (
     hostname: string,
     lookupOpts: any,
@@ -413,9 +414,10 @@ export function createPinnedLookup(addresses: string[]) {
       return;
     }
     if (wantAll) {
-      cb(null, filtered);
+      cb(null, filtered.slice());
     } else {
-      cb(null, filtered[0].address, filtered[0].family);
+      const chosen = opts.roundRobin ? filtered[addrIdx++ % filtered.length] : filtered[0];
+      cb(null, chosen.address, chosen.family);
     }
   };
 }

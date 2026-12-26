@@ -143,11 +143,3 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
   - *Given* obsolete prototype leftovers (`n8n/inbox_webhook.json`, `docs/archive/implementation_plan_v1.md`, `docs/kairos-architecture.html`) were deleted, *when* `verify.sh` runs, *then* zero broken references remain in code, `docker-compose.yml`, or scripts.
 
 *All planned slices `S0`–`S8` are complete. Ready for Stage 1 Founder Dogfooding (≥5 active useful days/week for 2 consecutive weeks) and Stage 2 Open-Source Launch.*
-
-### Upcoming Slices (Rolling-Wave Outline)
-- **S3 (Telegram Dropzone):** SQLite `pending_actions` table + inline `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons surviving container restarts; zero-tool (`functionDeclarations: []`) structured extraction for PDFs, photos, voice notes, and forwarded messages; confirm-vs-ignore telemetry in `/status`.
-- **S4 (`USER.md` & Personal MCP):** Durable `vault/USER.md` profile facts proposed via `pending_actions`; `vault.example/` templates; authenticated local/Tailscale MCP server serving vault search/read/write, Inbox, reminders, calendar, and `action_ledger`.
-- **S5 (`LLM_CHAIN` & Eval):** Vendor-neutral `chat_turns` translator (deterministic `tool_call_id`s, strip `thoughtSignature` for non-Gemini targets), `OpenAiCompatibleLlmClient` (`host.docker.internal` for Ollama), empty `GEMINI_API_KEY` allowed when another provider is configured, per-model tool profile (`full` vs `core`), and `npm run eval:model` live behavioral suite.
-- **S6 (`IMAP` Dropbox):** Read-only `imapflow` poller with SQLite UID watermark (zero `SMTP`) feeding the exact `S3` zero-tool extractor and confirmation card.
-- **S7 (`CalDAV`):** Optional `tsdav` read/write provider (`CALDAV_URL`, `CALDAV_USERNAME`, `CALDAV_PASSWORD`), allowing operator LAN/Tailscale hosts.
-- **S8 (OSS Prep):** Interactive `npm run setup`, remove prototype leftovers (`n8n/`, `docs/archive/`, `docs/kairos-architecture.html`), and publish launch README + EU-hosted waitlist hook.

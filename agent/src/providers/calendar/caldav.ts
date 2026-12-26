@@ -1,6 +1,5 @@
 import * as crypto from 'crypto';
 import * as https from 'https';
-import * as net from 'net';
 import { DAVClient, ensureTrailingSlash, type DAVCalendar, type DAVCalendarObject } from 'tsdav';
 import {
   isValidYmd,
@@ -9,7 +8,11 @@ import {
   type ListCalendarOptions,
   type UpdateCalendarEventInput,
 } from '../../google';
-import { resolveAndValidateExternalUrl, type DnsLookupFn } from '../../security';
+import {
+  createPinnedLookup,
+  resolveAndValidateExternalUrl,
+  type DnsLookupFn,
+} from '../../security';
 import {
   expandIcsCalendarEvents,
   parseIcsCalendar,
@@ -203,7 +206,8 @@ export function hasCaldavConfig(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 export function parseCaldavConfig(env: NodeJS.ProcessEnv = process.env): CaldavConfig {
-  const rawUrl = (env.CALDAV_URL || '').trim();
+  const rawUrlUntrimmed = env.CALDAV_URL || '';
+  const rawUrl = rawUrlUntrimmed.trim();
   const username = (env.CALDAV_USERNAME || '').trim();
   const password = env.CALDAV_PASSWORD ?? '';
   const calendarName = env.CALDAV_CALENDAR_NAME?.trim() || undefined;
@@ -224,11 +228,11 @@ export function parseCaldavConfig(env: NodeJS.ProcessEnv = process.env): CaldavC
     };
   }
 
-  // Validate raw host BEFORE WHATWG new URL() normalizes octal/hex/integer IPv4 forms
-  if (hasBackslashBeforePath(rawUrl)) {
+  // Validate raw untrimmed URL BEFORE WHATWG new URL() normalizes control chars or octal/hex/integer IPv4 forms
+  if (hasBackslashBeforePath(rawUrlUntrimmed)) {
     return {
       enabled: false,
-      misconfiguredReason: 'backslash in CALDAV_URL authority rejected',
+      misconfiguredReason: 'control character or backslash in CALDAV_URL rejected',
       url: '',
       username: '',
       password: '',
@@ -385,46 +389,7 @@ async function pinnedHttpsRequest(
     reqHeaders['content-length'] = String(bodyBuf.byteLength);
   }
 
-  const normalizedPinned = pinnedAddrs
-    .map((addr) => addr.trim().split('%')[0])
-    .filter((addr) => net.isIP(addr) === 4 || net.isIP(addr) === 6)
-    .map((addr) => ({ address: addr, family: net.isIP(addr) === 6 ? 6 : 4 }));
-
-  let addrIdx = 0;
-  const customLookup = (
-    hostname: string,
-    lookupOpts: any,
-    cb: (err: NodeJS.ErrnoException | null, address?: any, family?: number) => void
-  ) => {
-    const callback = typeof lookupOpts === 'function' ? lookupOpts : cb;
-    const rawFamily =
-      typeof lookupOpts === 'number'
-        ? lookupOpts
-        : typeof lookupOpts === 'object' && lookupOpts !== null
-          ? lookupOpts.family
-          : 0;
-    const requestedFamily =
-      rawFamily === 4 || rawFamily === 'IPv4' ? 4 : rawFamily === 6 || rawFamily === 'IPv6' ? 6 : 0;
-    const wantAll = typeof lookupOpts === 'object' && lookupOpts !== null && Boolean(lookupOpts.all);
-    const filtered = requestedFamily
-      ? normalizedPinned.filter((a) => a.family === requestedFamily)
-      : normalizedPinned;
-    if (filtered.length === 0) {
-      const err = Object.assign(
-        new Error(`No validated DNS addresses available for ${hostname} (family=${requestedFamily || 'any'})`),
-        { code: 'ENOTFOUND' }
-      ) as NodeJS.ErrnoException;
-      callback(err);
-      return;
-    }
-    if (wantAll) {
-      callback(null, filtered);
-      return;
-    }
-    const chosen = filtered[addrIdx % filtered.length];
-    addrIdx++;
-    callback(null, chosen.address, chosen.family);
-  };
+  const customLookup = createPinnedLookup(pinnedAddrs, { roundRobin: true });
 
   return new Promise<Response>((resolve, reject) => {
     let settled = false;

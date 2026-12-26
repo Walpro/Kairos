@@ -19,8 +19,26 @@ interface VaultChunk {
 
 export function ensureInboxExists(vaultDir: string): string {
   const inboxPath = safeVaultPath(vaultDir, 'Inbox.md');
-  if (!fs.existsSync(inboxPath)) {
-    fs.writeFileSync(inboxPath, '# Inbox\n\n---\n', 'utf8');
+  let lstat: fs.Stats | null = null;
+  try {
+    lstat = fs.lstatSync(inboxPath);
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') throw err;
+    lstat = null;
+  }
+  if (lstat) {
+    if (lstat.isSymbolicLink()) {
+      throw new Error('Refusing to access symlinked Inbox.md');
+    }
+    return inboxPath;
+  }
+  try {
+    fs.writeFileSync(inboxPath, '# Inbox\n\n---\n', { encoding: 'utf8', flag: 'wx' });
+  } catch (err: any) {
+    if (err?.code !== 'EEXIST') throw err;
+    if (fs.lstatSync(inboxPath).isSymbolicLink()) {
+      throw new Error('Refusing to access symlinked Inbox.md');
+    }
   }
   return inboxPath;
 }

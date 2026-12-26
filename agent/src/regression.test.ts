@@ -6380,3 +6380,161 @@ test('H1 Integration: vaultTools, MCP SQL/batch/port/CT/-32002/Inbox, IMAP, CalD
     fs.rmSync(tmpVault, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// H2 Hardening Pass — Final Security/DRY Polish
+// ---------------------------------------------------------------------------
+
+test('H2 Hardening: Inbox symlink guard, bare non-dot/1-char TLD email, CalDAV edge controls, round-robin pinned lookup, DB limit bounds, encoded token scrub', async () => {
+  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-h2-'));
+  const db = new KairosDb(':memory:');
+  const fixedNow = new Date('2026-12-26T10:00:00Z');
+  const ownerId = 515151;
+
+  try {
+    // 1. ensureInboxExists & addInboxItem refuse intra-vault symlink Inbox.md -> ok.md
+    const okPath = path.join(tmpVault, 'ok.md');
+    fs.writeFileSync(okPath, 'precious-content\n', 'utf8');
+    fs.symlinkSync(okPath, path.join(tmpVault, 'Inbox.md'));
+
+    assert.throws(() => ensureInboxExists(tmpVault), /symlinked Inbox\.md/i);
+    const registry = new ToolRegistry();
+    registry.registerAll(createVaultTools(tmpVault, { db }));
+    const addRes = await registry.execute(
+      'addInboxItem',
+      { text: 'Should not touch ok.md' },
+      { chatId: String(ownerId), timezone: 'Europe/Berlin', now: fixedNow }
+    );
+    assert.match(addRes.result, /Error:.*symlinked Inbox\.md/i);
+    assert.equal(fs.readFileSync(okPath, 'utf8'), 'precious-content\n');
+
+    // 2. extractEmailAddresses catches bare non-dot and 1-char TLD addresses in mixed From headers
+    const localFrom = extractEmailAddresses(['<trusted@partner.example>, evil@localhost']);
+    assert.deepEqual(localFrom.addresses, ['trusted@partner.example', 'evil@localhost']);
+    assert.equal(localFrom.addresses.every((a) => isSenderAllowed(a, ['@partner.example'])), false);
+
+    const shortTldFrom = extractEmailAddresses(['<trusted@partner.example>, evil@a.c']);
+    assert.deepEqual(shortTldFrom.addresses, ['trusted@partner.example', 'evil@a.c']);
+    assert.equal(shortTldFrom.addresses.every((a) => isSenderAllowed(a, ['@partner.example'])), false);
+
+    for (const trickyHeader of [
+      'foo@partner.example@evil.com',
+      '<trusted@partner.example>, foo@.',
+      '<trusted@partner.example>, foo@partner.example/evil.org',
+    ]) {
+      const parsed = extractEmailAddresses([trickyHeader]);
+      assert.equal(
+        parsed.addresses.every((a) => isSenderAllowed(a, ['@partner.example'])),
+        false,
+        `Expected fail-closed rejection for From header: ${trickyHeader}`
+      );
+    }
+
+    // 3. parseCaldavConfig rejects leading/trailing ASCII control characters
+    for (const badEnvUrl of [
+      '\thttps://dav.example.com/cal/',
+      'https://dav.example.com/cal/\n',
+      'https://dav.example.com/cal/\r',
+    ]) {
+      const cfg = parseCaldavConfig({
+        CALDAV_URL: badEnvUrl,
+        CALDAV_USERNAME: 'alice',
+        CALDAV_PASSWORD: 'pw',
+      });
+      assert.equal(cfg.enabled, false, `Expected rejected CALDAV_URL: ${JSON.stringify(badEnvUrl)}`);
+      assert.match(String(cfg.misconfiguredReason), /control character/i);
+    }
+
+    // 4. createPinnedLookup roundRobin cycles within filtered family & fails ENOTFOUND on missing family
+    const rrLookup = createPinnedLookup(['93.184.216.34', '93.184.216.35', '2001:db8::1'], {
+      roundRobin: true,
+    });
+    const lookupOnce = (opts: any) =>
+      new Promise<{ address: string; family: number }>((resolve, reject) => {
+        rrLookup('example.com', opts, (err: any, address: string, family: number) =>
+          err ? reject(err) : resolve({ address, family })
+        );
+      });
+    assert.deepEqual(await lookupOnce({ family: 4 }), { address: '93.184.216.34', family: 4 });
+    assert.deepEqual(await lookupOnce({ family: 4 }), { address: '93.184.216.35', family: 4 });
+    assert.deepEqual(await lookupOnce({ family: 4 }), { address: '93.184.216.34', family: 4 });
+    assert.deepEqual(await lookupOnce({ family: 6 }), { address: '2001:db8::1', family: 6 });
+
+    const v4Only = createPinnedLookup(['93.184.216.34'], { roundRobin: true });
+    await assert.rejects(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          v4Only('example.com', { family: 6 }, (err: any) => (err ? reject(err) : resolve()));
+        }),
+      (err: any) => err?.code === 'ENOTFOUND'
+    );
+
+    // 5. db.listRecentVerifiedActions guards NaN, Infinity, and -Infinity
+    db.recordVerifiedAction({
+      chatId: String(ownerId),
+      surface: 'telegram',
+      toolName: 'addInboxItem',
+      receipt: 'H2 item 1',
+      createdAtMs: fixedNow.getTime() - 2000,
+    });
+    db.recordVerifiedAction({
+      chatId: String(ownerId),
+      surface: 'telegram',
+      toolName: 'addInboxItem',
+      receipt: 'H2 item 2',
+      createdAtMs: fixedNow.getTime() - 1000,
+    });
+    assert.equal(db.listRecentVerifiedActions(NaN).length, 2);
+    assert.equal(db.listRecentVerifiedActions(Infinity).length, 2);
+    assert.equal(db.listRecentVerifiedActions(-Infinity).length, 2);
+
+    // 6. bot text-turn error reply and console.error scrub URL-encoded botToken
+    const token = '123456:H2_SECRET_BOT_TOKEN_ABC';
+    const encodedToken = encodeURIComponent(token);
+    assert.notEqual(encodedToken, token);
+    const replies: string[] = [];
+    const loggedErrors: string[] = [];
+    const origConsoleError = console.error;
+    console.error = (...args: any[]) => loggedErrors.push(args.map(String).join(' '));
+    try {
+      const { bot } = createKairosBot({
+        botToken: token,
+        allowedTelegramUserIds: new Set([ownerId]),
+        vaultDir: tmpVault,
+        timezone: 'Europe/Berlin',
+        db,
+        llm: new ScriptedFakeLlmClient(() => {
+          throw new Error(`upstream encoded leak ${encodedToken}`);
+        }),
+        tools: createTestRegistry(tmpVault, db),
+        calendarProvider: new DisabledCalendarProvider(),
+        modelChainLabel: 'fake',
+        callApiOverride: async (method, payload) => {
+          if (method === 'sendMessage') replies.push(String(payload.text || ''));
+          return { message_id: replies.length };
+        },
+      });
+      await bot.handleUpdate({
+        update_id: 10,
+        message: {
+          message_id: 10,
+          date: Math.floor(fixedNow.getTime() / 1000),
+          chat: { id: ownerId, type: 'private' as const },
+          from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+          text: 'trigger encoded error',
+        },
+      } as any);
+      assert.ok(replies.length >= 1);
+      assert.ok(loggedErrors.length >= 1);
+      assert.equal(replies.join('\n').includes(encodedToken), false);
+      assert.equal(loggedErrors.join('\n').includes(encodedToken), false);
+      assert.match(replies.join('\n'), /\[REDACTED_TOKEN\]/);
+      assert.match(loggedErrors.join('\n'), /\[REDACTED_TOKEN\]/);
+    } finally {
+      console.error = origConsoleError;
+    }
+  } finally {
+    db.close();
+    fs.rmSync(tmpVault, { recursive: true, force: true });
+  }
+});
