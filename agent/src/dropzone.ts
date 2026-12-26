@@ -504,7 +504,8 @@ export function formatDropzoneProposalCard(
   now: Date = new Date()
 ): string {
   const badge = SOURCE_BADGES[sourceKind as DropzoneSourceKind] || '📥 Dropzone';
-  const lines: string[] = [`${badge} Proposal #${pendingId}`, `*${proposal.title}*`];
+  const safeCardTitle = proposal.title.replace(/\*/g, '').replace(/[\r\n]+/g, ' ').trim() || proposal.title;
+  const lines: string[] = [`${badge} Proposal #${pendingId}`, `**${safeCardTitle}**`];
 
   if (fallbackNotice) {
     lines.push(`_${fallbackNotice}_`);

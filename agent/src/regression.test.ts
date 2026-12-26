@@ -6,7 +6,13 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import type { Content } from '@google/genai';
-import { createKairosBot, markdownToTelegramHtml, scrubBotToken, type TelegramApiCall } from './bot';
+import {
+  createKairosBot,
+  markdownToTelegramHtml,
+  scrubBotToken,
+  splitTelegramMessage,
+  type TelegramApiCall,
+} from './bot';
 import { formatBackupStatusLine, readBackupStatus, runMorningBriefing } from './briefing';
 import { parseAllowedUserIds, loadConfig } from './config';
 import { KairosDb } from './db';
@@ -6811,6 +6817,193 @@ test('Telegram formatting: markdownToTelegramHtml converts Markdown safely and f
     assert.equal(sendCalls[0].payload.text, '<b>Bold reply</b> with <code>code_block</code>');
     assert.equal(sendCalls[1].payload.parse_mode, undefined);
     assert.equal(sendCalls[1].payload.text, '**Bold reply** with `code_block`');
+
+    // 1. Overlapping/mismatched Markdown never emits cross-nested HTML tags
+    const overlap = markdownToTelegramHtml('**bold _italic** still italic_');
+    assert.doesNotMatch(overlap, /<b>[^<]*<i>[^<]*<\/b>/);
+    assert.equal(overlap, '<b>bold _italic</b> still italic_');
+    const unclosed = markdownToTelegramHtml('**unclosed *star** and *next*');
+    assert.equal(unclosed, '<b>unclosed *star</b> and <i>next</i>');
+
+    // 2. Valid nested formatting works cleanly
+    assert.equal(
+      markdownToTelegramHtml('**bold *italic* inside**'),
+      '<b>bold <i>italic</i> inside</b>'
+    );
+
+    // 3. Heading containing bold, multi-bold, and partial-bold never corrupts or double-wraps <b><b>
+    assert.equal(
+      markdownToTelegramHtml("### **Today's Priorities**"),
+      "<b>Today's Priorities</b>"
+    );
+    assert.equal(
+      markdownToTelegramHtml('### **A** and **B**'),
+      '<b>A and B</b>'
+    );
+    assert.equal(
+      markdownToTelegramHtml('### **Title**: details'),
+      '<b>Title: details</b>'
+    );
+    assert.equal(markdownToTelegramHtml('**__bold__**'), '<b>bold</b>');
+
+    // 4. Bold inside link label + URL underscores untouched + single-escaped &
+    assert.equal(
+      markdownToTelegramHtml('[**Kairos Docs**](https://en.wikipedia.org/wiki/Foo_bar_baz?a=1&b=2)'),
+      '<a href="https://en.wikipedia.org/wiki/Foo_bar_baz?a=1&amp;b=2"><b>Kairos Docs</b></a>'
+    );
+
+    // 5. Adversarial XSS/attribute injection & placeholder-in-href / KTGB-in-label blocked
+    const xss = markdownToTelegramHtml(
+      '[x](https://evil.com"onclick="alert(1)) [y](javascript:alert(1)) <a href="javascript:alert(1)">z</a>'
+    );
+    assert.doesNotMatch(xss, /<a\b/i);
+    assert.match(xss, /&lt;a href="javascript:alert\(1\)"&gt;z&lt;\/a&gt;/);
+
+    const hrefBreakout = markdownToTelegramHtml('[click](https://evil.com/`"onclick="alert(1)`)');
+    assert.doesNotMatch(hrefBreakout, /<a\b[^>]*<code>/i);
+    assert.doesNotMatch(hrefBreakout, /onclick="alert\(1\)"/i);
+
+    const blockInLink = markdownToTelegramHtml('[```\npre\n```](https://example.com)');
+    assert.doesNotMatch(blockInLink, /<a\b[^>]*<pre>/i);
+
+    // 5b. Deep inline nesting leaks zero \x00KTG placeholder tokens
+    const deepNested = markdownToTelegramHtml('***~~__**a *b _c_ d* e**__~~***');
+    assert.equal(deepNested.includes('\x00'), false);
+    assert.equal(deepNested.includes('KTG'), false);
+
+    // 6. Fence-aware splitTelegramMessage closes/reopens code fences, respects maxLen, and terminates on long tags
+    const fencedText = '```ts\nconst a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\nconst e = 5;\n```';
+    const splitChunks = splitTelegramMessage(fencedText, 45);
+    assert.ok(splitChunks.length >= 2);
+    assert.ok(splitChunks.every((c) => c.length <= 45));
+    assert.ok(splitChunks[0].endsWith('\n```'));
+    assert.ok(splitChunks[1].startsWith('```ts\n'));
+    assert.ok(splitChunks.join('\n').includes('const a = 1;'));
+    assert.ok(splitChunks.join('\n').includes('const e = 5;'));
+
+    // Long fence info-strings must terminate cleanly without hanging
+    const longTag1 = splitTelegramMessage('```' + 'L'.repeat(1750) + '\n' + 'x'.repeat(3000) + '\n```', 3500);
+    assert.ok(longTag1.length >= 2);
+    const longTag2 = splitTelegramMessage('```' + 'L'.repeat(3495) + '\n' + 'x'.repeat(100) + '\n```', 3500);
+    assert.ok(longTag2.length >= 2);
+    const smallMaxTag = splitTelegramMessage('```typescript\n' + 'x'.repeat(100) + '\n```', 20);
+    assert.ok(smallMaxTag.length >= 2);
+
+    // 7. High-expansion HTML chunk (>4096 after escaping) splits automatically into <=4096 HTML sends with zero truncation
+    const overflowCalls: TelegramApiCall[] = [];
+    const { bot: overflowBot } = createKairosBot({
+      allowedTelegramUserIds: new Set([ownerId]),
+      vaultDir: tmpVault,
+      timezone: 'Europe/Berlin',
+      db,
+      llm: new ScriptedFakeLlmClient(() => ({
+        text: '<'.repeat(1200),
+        functionCalls: [],
+        rawModelContent: { role: 'model', parts: [{ text: 'overflow' }] },
+        modelUsed: 'fake-overflow',
+      })),
+      tools: createTestRegistry(tmpVault, db),
+      calendarProvider: new DisabledCalendarProvider(),
+      modelChainLabel: 'fake',
+      callApiOverride: async (method, payload) => {
+        overflowCalls.push({ method, payload });
+        return { message_id: overflowCalls.length };
+      },
+    });
+    await overflowBot.handleUpdate({
+      update_id: 2,
+      message: {
+        message_id: 2,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: ownerId, type: 'private' as const },
+        from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+        text: 'overflow',
+      },
+    } as any);
+    const overflowSends = overflowCalls.filter((c) => c.method === 'sendMessage');
+    assert.ok(overflowSends.length >= 2);
+    let totalLtCount = 0;
+    for (const sc of overflowSends) {
+      assert.equal(sc.payload.parse_mode, 'HTML');
+      assert.ok(String(sc.payload.text).length <= 4096);
+      totalLtCount += (String(sc.payload.text).match(/&lt;/g) || []).length;
+    }
+    assert.equal(totalLtCount, 1200);
+
+    // 7b. Unclosed fence whose newline sits between 25%-75% of overflowing chunk terminates cleanly
+    const fenceOverflowCalls: TelegramApiCall[] = [];
+    const { bot: fenceOverflowBot } = createKairosBot({
+      allowedTelegramUserIds: new Set([ownerId]),
+      vaultDir: tmpVault,
+      timezone: 'Europe/Berlin',
+      db,
+      llm: new ScriptedFakeLlmClient(() => ({
+        text: '```' + 'lang'.repeat(120) + '\n' + '<'.repeat(1200),
+        functionCalls: [],
+        rawModelContent: { role: 'model', parts: [{ text: 'fence-overflow' }] },
+        modelUsed: 'fake-fence-overflow',
+      })),
+      tools: createTestRegistry(tmpVault, db),
+      calendarProvider: new DisabledCalendarProvider(),
+      modelChainLabel: 'fake',
+      callApiOverride: async (method, payload) => {
+        fenceOverflowCalls.push({ method, payload });
+        return { message_id: fenceOverflowCalls.length };
+      },
+    });
+    await fenceOverflowBot.handleUpdate({
+      update_id: 3,
+      message: {
+        message_id: 3,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: ownerId, type: 'private' as const },
+        from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+        text: 'fence-overflow',
+      },
+    } as any);
+    const fenceOverflowSends = fenceOverflowCalls.filter((c) => c.method === 'sendMessage');
+    assert.ok(fenceOverflowSends.length >= 1 && fenceOverflowSends.length <= 20);
+    assert.ok(fenceOverflowSends.every((c) => String(c.payload.text).length <= 4096));
+
+    // 8. deliverDropzoneProposalToChat renders bold title and italic notice as Telegram HTML
+    const dzCalls: TelegramApiCall[] = [];
+    const { deliverDropzoneProposalToChat } = createKairosBot({
+      allowedTelegramUserIds: new Set([ownerId]),
+      vaultDir: tmpVault,
+      timezone: 'Europe/Berlin',
+      db,
+      llm: new ScriptedFakeLlmClient(() => ({
+        text: 'unused',
+        functionCalls: [],
+        rawModelContent: { role: 'model', parts: [{ text: 'unused' }] },
+        modelUsed: 'fake',
+      })),
+      tools: createTestRegistry(tmpVault, db),
+      calendarProvider: new DisabledCalendarProvider(),
+      modelChainLabel: 'fake',
+      callApiOverride: async (method, payload) => {
+        dzCalls.push({ method, payload });
+        return { message_id: dzCalls.length };
+      },
+    });
+    const pendingRow = db.createPendingAction({
+      chatId: String(ownerId),
+      kind: 'dropzone',
+      sourceKind: 'email',
+      payloadJson: JSON.stringify({
+        title: 'Quarterly Tax Reminder',
+        summary: 'File before Friday.',
+        inboxItems: ['File quarterly taxes'],
+        reminders: [],
+        briefingItems: [],
+      }),
+    });
+    await deliverDropzoneProposalToChat(pendingRow, 'Fallback extraction used');
+    const dzSend = dzCalls.find((c) => c.method === 'sendMessage');
+    assert.ok(dzSend);
+    assert.equal(dzSend.payload.parse_mode, 'HTML');
+    assert.match(String(dzSend.payload.text), /<b>Quarterly Tax Reminder<\/b>/);
+    assert.match(String(dzSend.payload.text), /<i>Fallback extraction used<\/i>/);
   } finally {
     db.close();
     fs.rmSync(tmpVault, { recursive: true, force: true });

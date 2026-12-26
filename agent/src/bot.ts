@@ -69,16 +69,72 @@ export interface KairosBotHandle {
   deliverDropzoneProposalToChat: (row: PendingActionRow, fallbackNotice?: string) => Promise<void>;
 }
 
+function getSafeReopenLang(lang: string, safeMax: number): string {
+  const clean = lang.trim();
+  const limit = Math.max(0, Math.min(32, Math.floor(safeMax / 4)));
+  if (!clean || clean.length > limit) return '';
+  return /^[A-Za-z0-9_+-]+$/.test(clean) ? clean : '';
+}
+
+function updateOpenFenceState(text: string, initialLang: string | null): string | null {
+  let openLang = initialLang;
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^[ \t]{0,3}```([^\n`]*)$/.exec(line);
+    if (!m) continue;
+    const tag = m[1].trim();
+    if (openLang === null) {
+      openLang = tag;
+    } else if (!tag) {
+      openLang = null;
+    }
+  }
+  return openLang;
+}
+
 export function splitTelegramMessage(text: string, maxLen: number = 4000): string[] {
   if (text.length <= maxLen) return [text];
+  const safeMax = Math.max(20, maxLen);
   const chunks: string[] = [];
   let remaining = text;
-  while (remaining.length > maxLen) {
-    let splitAt = remaining.lastIndexOf('\n', maxLen);
-    if (splitAt < maxLen / 2) splitAt = maxLen;
-    chunks.push(remaining.slice(0, splitAt).trim());
-    remaining = remaining.slice(splitAt).trim();
+  let openFenceLang: string | null = null;
+
+  while (remaining.length > safeMax) {
+    // Always reserve 4 chars for a potential closing "\n```" so chunks never exceed safeMax
+    const effectiveMax = Math.max(10, safeMax - 4);
+    let splitAt = remaining.lastIndexOf('\n', effectiveMax);
+    if (splitAt < effectiveMax / 2) splitAt = effectiveMax;
+    if (splitAt <= 0) splitAt = effectiveMax;
+
+    const rawChunk = remaining.slice(0, splitAt);
+    const tail = remaining.slice(splitAt).replace(/^\r?\n/, '');
+    const nextOpenLang = updateOpenFenceState(rawChunk, openFenceLang);
+
+    if (nextOpenLang !== null && tail.length > 0) {
+      const reopenLang = getSafeReopenLang(nextOpenLang, safeMax);
+      const reopen = '```' + reopenLang + '\n';
+      const candidateRemaining = reopen + tail;
+      // Hard forward-progress guarantee: never let remaining stall or grow
+      if (candidateRemaining.length < remaining.length) {
+        const closedChunk = rawChunk.replace(/\s+$/, '') + '\n```';
+        chunks.push(closedChunk.length <= safeMax ? closedChunk : rawChunk.slice(0, safeMax));
+        remaining = candidateRemaining;
+        openFenceLang = reopenLang;
+        continue;
+      }
+    }
+
+    const trimmed = rawChunk.trim();
+    if (trimmed) chunks.push(trimmed);
+    const fallbackNext = tail.trim();
+    // Strict decrease guarantee even if tail starts with whitespace
+    if (fallbackNext.length >= remaining.length) {
+      remaining = remaining.slice(effectiveMax);
+    } else {
+      remaining = fallbackNext;
+    }
+    openFenceLang = nextOpenLang;
   }
+
   if (remaining) chunks.push(remaining);
   return chunks;
 }
@@ -91,83 +147,266 @@ function escapeTelegramHtmlAttr(raw: string): string {
   return escapeTelegramHtml(raw).replace(/"/g, '&quot;');
 }
 
+function isWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /\w/.test(ch);
+}
+
 /**
  * Converts common LLM Markdown (**bold**, *italic*, _italic_, `code`, ```blocks```,
  * # headings, ~~strike~~, * bullets, [links](https://...)) into Telegram-safe HTML.
- * Escapes raw HTML first so untrusted content can never inject tags.
+ * Uses linear delimiter scanning with typed placeholders so untrusted input cannot
+ * inject HTML, break out of attributes, trigger ReDoS, or produce cross-nested tags.
  */
 export function markdownToTelegramHtml(raw: string): string {
   if (!raw) return '';
-  const placeholders: string[] = [];
-  const stash = (html: string): string => {
-    const token = `\x00KAIROSTG_${placeholders.length}\x00`;
-    placeholders.push(html);
+  const blockPlaceholders: string[] = [];
+  const inlinePlaceholders: string[] = [];
+
+  const stashBlock = (html: string): string => {
+    const token = `\x00KTGB${blockPlaceholders.length}\x00`;
+    blockPlaceholders.push(html);
+    return token;
+  };
+  const stashInline = (html: string): string => {
+    const token = `\x00KTGI${inlinePlaceholders.length}\x00`;
+    inlinePlaceholders.push(html);
     return token;
   };
 
+  const replaceInlineDelimiter = (
+    input: string,
+    delim: string,
+    tag: 'b' | 'i' | 's' | 'bi',
+    opts: { wordBoundary?: boolean; disallowAdjacentChar?: string },
+    depth: number,
+    activeTags: Set<'b' | 'i' | 's'>
+  ): string => {
+    let out = '';
+    let pos = 0;
+    const len = delim.length;
+
+    while (pos < input.length) {
+      const start = input.indexOf(delim, pos);
+      if (start === -1) {
+        out += input.slice(pos);
+        break;
+      }
+
+      const prev = start > 0 ? input[start - 1] : undefined;
+      const nextAfterOpen = input[start + len];
+      const badOpen =
+        !nextAfterOpen ||
+        /\s/.test(nextAfterOpen) ||
+        nextAfterOpen === '\n' ||
+        (opts.wordBoundary && isWordChar(prev)) ||
+        (opts.disallowAdjacentChar !== undefined &&
+          (prev === opts.disallowAdjacentChar || nextAfterOpen === opts.disallowAdjacentChar));
+
+      if (badOpen) {
+        out += input.slice(pos, start + len);
+        pos = start + len;
+        continue;
+      }
+
+      const lineEnd = input.indexOf('\n', start + len);
+      const searchLimit = lineEnd === -1 ? input.length : lineEnd;
+      let searchFrom = start + len;
+      let matchedEnd = -1;
+
+      while (searchFrom < searchLimit) {
+        const candidate = input.indexOf(delim, searchFrom);
+        if (candidate === -1 || candidate >= searchLimit) break;
+        const beforeClose = input[candidate - 1];
+        const afterClose = input[candidate + len];
+        const badClose =
+          !beforeClose ||
+          /\s/.test(beforeClose) ||
+          (opts.wordBoundary && isWordChar(afterClose)) ||
+          (opts.disallowAdjacentChar !== undefined &&
+            (beforeClose === opts.disallowAdjacentChar || afterClose === opts.disallowAdjacentChar));
+        if (!badClose) {
+          const innerSlice = input.slice(start + len, candidate);
+          if (!innerSlice.includes('\x00KTGB') && !innerSlice.includes('<') && !innerSlice.includes('>')) {
+            matchedEnd = candidate;
+            break;
+          }
+        }
+        searchFrom = candidate + len;
+      }
+
+      if (matchedEnd === -1) {
+        out += input.slice(pos, start + len);
+        pos = start + len;
+        continue;
+      }
+
+      out += input.slice(pos, start);
+      const innerRaw = input.slice(start + len, matchedEnd);
+
+      const nextActive = new Set(activeTags);
+      let openTag = '';
+      let closeTag = '';
+      if (tag === 'bi') {
+        if (!activeTags.has('b')) {
+          openTag += '<b>';
+          closeTag = '</b>' + closeTag;
+          nextActive.add('b');
+        }
+        if (!activeTags.has('i')) {
+          openTag += '<i>';
+          closeTag = '</i>' + closeTag;
+          nextActive.add('i');
+        }
+      } else if (!activeTags.has(tag)) {
+        openTag = `<${tag}>`;
+        closeTag = `</${tag}>`;
+        nextActive.add(tag);
+      }
+
+      const innerFormatted =
+        depth < 4 ? applyInlineFormatting(innerRaw, depth + 1, nextActive) : innerRaw;
+      const wrapped = openTag ? `${openTag}${innerFormatted}${closeTag}` : innerFormatted;
+      out += stashInline(wrapped);
+      pos = matchedEnd + len;
+    }
+
+    return out;
+  };
+
+  const applyInlineFormatting = (
+    input: string,
+    depth: number = 0,
+    activeTags: Set<'b' | 'i' | 's'> = new Set()
+  ): string => {
+    let s = input;
+    s = replaceInlineDelimiter(s, '***', 'bi', { disallowAdjacentChar: '*' }, depth, activeTags);
+    s = replaceInlineDelimiter(s, '**', 'b', { disallowAdjacentChar: '*' }, depth, activeTags);
+    s = replaceInlineDelimiter(
+      s,
+      '__',
+      'b',
+      { wordBoundary: true, disallowAdjacentChar: '_' },
+      depth,
+      activeTags
+    );
+    s = replaceInlineDelimiter(s, '~~', 's', { disallowAdjacentChar: '~' }, depth, activeTags);
+    s = replaceInlineDelimiter(s, '*', 'i', { disallowAdjacentChar: '*' }, depth, activeTags);
+    s = replaceInlineDelimiter(
+      s,
+      '_',
+      'i',
+      { wordBoundary: true, disallowAdjacentChar: '_' },
+      depth,
+      activeTags
+    );
+    return s;
+  };
+
+  // Strip null bytes so input cannot spoof typed placeholders
   let out = raw.replace(/\x00/g, '');
 
-  // 1. Protect fenced code blocks ```lang?\n...\n```
-  out = out.replace(/```[^\n`]*\n([\s\S]*?)```/g, (_m, code: string) =>
-    stash(`<pre><code>${escapeTelegramHtml(code.replace(/\n$/, ''))}</code></pre>`)
+  // 1. Protect fenced code blocks (multiline and single-line)
+  out = out.replace(/```([^\n`]*)\r?\n([\s\S]*?)```/g, (_m, _lang: string, code: string) =>
+    stashBlock(`<pre><code>${escapeTelegramHtml(code.replace(/\n$/, ''))}</code></pre>`)
+  );
+  out = out.replace(/```([^`\n]+)```/g, (_m, code: string) =>
+    stashBlock(`<pre><code>${escapeTelegramHtml(code)}</code></pre>`)
   );
 
   // 2. Protect inline code `...`
   out = out.replace(/`([^`\n]+)`/g, (_m, code: string) =>
-    stash(`<code>${escapeTelegramHtml(code)}</code>`)
+    stashInline(`<code>${escapeTelegramHtml(code)}</code>`)
   );
 
-  // 3. Escape raw HTML in remaining text
-  out = escapeTelegramHtml(out);
-
-  // 4. Safe http/https links [label](url)
+  // 3. Protect safe http/https links BEFORE escaping so URL underscores stay untouched.
+  // Reject any \x00 placeholders inside URL (prevents href attribute breakout) or KTGB inside label.
   out = out.replace(
-    /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    (_m, label: string, url: string) => {
-      const rawUrl = url.replace(/&amp;/g, '&');
-      return stash(`<a href="${escapeTelegramHtmlAttr(rawUrl)}">${label}</a>`);
+    /\[([^\]\n]+)\]\((https?:\/\/[^\s)<>"'\x00]+)\)/g,
+    (full, label: string, url: string) => {
+      if (url.includes('\x00') || label.includes('\x00KTGB')) {
+        return full;
+      }
+      const safeLabel = applyInlineFormatting(escapeTelegramHtml(label), 0, new Set());
+      return stashInline(`<a href="${escapeTelegramHtmlAttr(url)}">${safeLabel}</a>`);
     }
   );
 
-  // 5. Markdown headings (# .. ######) -> bold line
-  out = out.replace(/^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*$/gm, '<b>$1</b>');
+  // 4. Escape raw HTML in remaining text
+  out = escapeTelegramHtml(out);
+
+  // 5. Markdown headings (# .. ######) -> bold line (activeTags={'b'} suppresses nested <b><b>)
+  out = out.replace(/^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*$/gm, (full, heading: string) => {
+    if (heading.includes('\x00KTGB')) return full;
+    return stashInline(`<b>${applyInlineFormatting(heading, 0, new Set(['b']))}</b>`);
+  });
 
   // 6. Bullet lists starting with `* ` -> clean Unicode bullet `• `
   out = out.replace(/^([ \t]*)\*[ \t]+/gm, '$1• ');
 
-  // 7. Bold + italic (***text***)
-  out = out.replace(/\*\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*\*/g, '<b><i>$1</i></b>');
+  // 7. Linear, non-cross-nesting inline formatting
+  out = applyInlineFormatting(out, 0, new Set());
 
-  // 8. Bold (**text** and __text__)
-  out = out.replace(/\*\*([^\s*](?:[\s\S]*?[^\s*])?)\*\*/g, '<b>$1</b>');
-  out = out.replace(/(?<![\w])__([^\s_](?:[\s\S]*?[^\s_])?)__(?![\w])/g, '<b>$1</b>');
-
-  // 9. Strikethrough (~~text~~)
-  out = out.replace(/~~([^\s~](?:[^~\n]*?[^\s~])?)~~/g, '<s>$1</s>');
-
-  // 10. Italic (*text* and word-boundary _text_, preserving snake_case_identifiers)
-  out = out.replace(/(?<!\*)\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?!\*)/g, '<i>$1</i>');
-  out = out.replace(/(?<![\w])_([^\s_](?:[^_\n]*?[^\s_])?)_(?![\w])/g, '<i>$1</i>');
-
-  // 11. Restore stashed code blocks, inline code, and links
-  out = out.replace(/\x00KAIROSTG_(\d+)\x00/g, (_m, idx: string) => placeholders[Number(idx)] ?? '');
+  // 8. Restore typed placeholders until fixed point (strict acyclic DAG guarantees termination)
+  const MAX_RESTORE_PASSES = 64;
+  for (let pass = 0; pass < MAX_RESTORE_PASSES; pass++) {
+    if (!out.includes('\x00KTG')) break;
+    const next = out
+      .replace(/\x00KTGI(\d+)\x00/g, (_m, idx: string) => inlinePlaceholders[Number(idx)] ?? '')
+      .replace(/\x00KTGB(\d+)\x00/g, (_m, idx: string) => blockPlaceholders[Number(idx)] ?? '');
+    if (next === out) break;
+    out = next;
+  }
 
   return out;
 }
 
+const MAX_HTML_SPLIT_DEPTH = 6;
+
 async function sendChunkWithHtmlFallback(
   sendFn: (text: string, opts?: any) => Promise<any>,
   plainChunk: string,
-  extra?: any
+  extra?: any,
+  depth: number = 0
 ): Promise<any> {
   const htmlChunk = markdownToTelegramHtml(plainChunk);
+  if (htmlChunk.length > 4096) {
+    if (depth < MAX_HTML_SPLIT_DEPTH && plainChunk.length > 400) {
+      const mid = Math.floor(plainChunk.length / 2);
+      const nlBefore = plainChunk.lastIndexOf('\n', mid);
+      const nlAfter = plainChunk.indexOf('\n', mid);
+      const splitAt =
+        nlBefore > plainChunk.length * 0.25
+          ? nlBefore
+          : nlAfter !== -1 && nlAfter < plainChunk.length * 0.75
+            ? nlAfter
+            : mid;
+      const firstRaw = plainChunk.slice(0, splitAt);
+      const secondRaw = plainChunk.slice(splitAt).replace(/^\r?\n/, '');
+      const openLang = updateOpenFenceState(firstRaw, null);
+      const safeReopenLang = openLang !== null ? getSafeReopenLang(openLang, plainChunk.length) : '';
+      const first = openLang !== null ? firstRaw.replace(/\s+$/, '') + '\n```' : firstRaw;
+      const second = openLang !== null ? '```' + safeReopenLang + '\n' + secondRaw : secondRaw;
+      // Require strict shrinkage on both halves so recursion always terminates
+      if (
+        first.trim().length > 0 &&
+        second.trim().length > 0 &&
+        first.length < plainChunk.length &&
+        second.length < plainChunk.length
+      ) {
+        await sendChunkWithHtmlFallback(sendFn, first, undefined, depth + 1);
+        return sendChunkWithHtmlFallback(sendFn, second, extra, depth + 1);
+      }
+    }
+    return sendFn(plainChunk.slice(0, 4096), extra);
+  }
+
   const htmlExtra = { ...(extra || {}), parse_mode: 'HTML' };
   try {
     return await sendFn(htmlChunk, htmlExtra);
   } catch (err: any) {
     const desc = String(err?.description || err?.message || '');
-    if (/can't parse entities|parse entities|entity/i.test(desc)) {
-      return await sendFn(plainChunk, extra);
+    if (/can't parse entities|parse entities|entity|message is too long/i.test(desc)) {
+      return await sendFn(plainChunk.slice(0, 4096), extra);
     }
     throw err;
   }
@@ -374,12 +613,12 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
         Markup.button.callback('🗑 Ignore', buildDropzoneCallbackData('ignore', row.id)),
       ],
     ]);
-    const chunks = splitTelegramMessage(cardText);
+    const chunks = splitTelegramMessage(cardText, 3500);
     let lastMsg: any;
     for (let i = 0; i < chunks.length; i++) {
       const isLast = i === chunks.length - 1;
-      lastMsg = await bot.telegram.sendMessage(
-        row.chat_id,
+      lastMsg = await sendChunkWithHtmlFallback(
+        (chunkText, opts) => bot.telegram.sendMessage(row.chat_id, chunkText, opts),
         chunks[i],
         isLast ? keyboard : undefined
       );
