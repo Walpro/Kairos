@@ -1,0 +1,13 @@
+{
+  "name": "kairos",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Kairos — Self-Hosted Personal AI Continuity Layer & Chief of Staff",
+  "scripts": {
+    "setup": "bash ./scripts/setup.sh",
+    "verify": "bash ./scripts/verify.sh --pre-commit",
+    "deploy": "bash ./scripts/verify.sh --deploy",
+    "eval:model": "docker compose exec -T kairos-agent npm run eval:model",
+    "backup": "bash ./scripts/backup.sh"
+  }
+}

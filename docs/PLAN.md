@@ -94,9 +94,9 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
 | **S5** | Multi-model router (`LLM_CHAIN`, canonical history translator, per-model tool profile, `npm run eval:model`) | 0.5–1 d | ✅ **DONE** |
 | **S6** | Forward-to-Kairos read-only `IMAP` adapter (zero `SMTP`, UID watermark, reuses `S3` pipeline) | 0.5 d | ✅ **DONE** |
 | **S7** | Optional two-way `CalDAV` provider (`tsdav` — defer if `.ics` + reminders suffice in dogfooding) | 0.5 d | ✅ **DONE** |
-| **S8** | 5-minute OSS onboarding (`npm run setup`, `vault.example/`, prototype cleanup, launch README) | 0.5 d | ⬜ **NEXT** |
+| **S8** | 5-minute OSS onboarding (`npm run setup`, `vault.example/`, prototype cleanup, launch README) | 0.5 d | ✅ **DONE** |
 
-### Completed Slice Acceptance Criteria (`S0`–`S7`)
+### Completed Slice Acceptance Criteria (`S0`–`S8`)
 - **S0 — Hermetic Harness:**
   - *Given* an agent tries to read `.env` or write inside live `vault/`, *when* `pre_tool_guard.py` runs, *then* it emits `{"decision": "deny"}`.
   - *Given* `docker-compose.yml` contains any `0.0.0.0` or bare port mapping, *when* `verify.sh` runs, *then* it fails closed.
@@ -137,10 +137,12 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
   - *Given* `CALENDAR_BACKEND=caldav` executes WebDAV requests or mutations, *when* `createSafeCaldavFetch` handles redirects/URLs, *then* all requests are locked strictly to exact `origin` (blocking Basic Auth leakage, TLS downgrade, and multi-tenant DDNS/port pivoting), public HTTPS pins DNS IPs to defeat rebinding TOCTOU, responses are capped at 10 MiB, `escapeIcsText` neutralizes CRLF and bare `\r` injection, `parseRawVeventFields` preserves `<1h`/`DURATION` durations, raw `SUMMARY` URLs, quoted colons, and master `VEVENT` selection, and stale cache serves `/briefing` cleanly while refusing mutating `PUT`/`DELETE` against stale ETags.
   - *Given* `CALENDAR_BACKEND=caldav` is unconfigured, misconfigured, or unreachable, *when* Kairos boots or runs `/status` / `/briefing`, *then* it degrades gracefully with honest status and scrubbed secrets (zero crashes).
 
-### Next Slice Acceptance Criteria (`S8` — 5-Minute OSS Onboarding & Launch README)
-- *Given* a fresh self-hoster clones the repo, *when* they run `npm run setup` (interactive or `--non-interactive` with defaults/flags), *then* it creates `.env` (mode `0600`, never overwriting an existing `.env` without `--force`), copies `vault.example/*.example.md` into `vault/` only if absent (never overwriting personal notes), verifies prerequisites, and prints exact next steps to boot Kairos cleanly.
-- *Given* someone reads `README.md`, *when* they inspect the quickstart and architecture sections, *then* it clearly explains the dual-sided vendor-agnostic value prop (`LLM_CHAIN`, `none|ics|caldav|google`, read-only `IMAP` dropbox, encrypted Restic backups, Telegram Dropzone, Desktop MCP), 5-minute setup, security invariants, and links to an optional EU-hosted waitlist placeholder — with zero personal data or stale prototype leftovers.
-- *Given* the repository is cleaned up for OSS launch, *when* prototype leftovers (if any, e.g. obsolete `n8n/`, `docs/archive/`, `docs/kairos-architecture.html`) are inspected, *then* unused legacy artifacts are removed cleanly without breaking `docker-compose.yml`, `verify.sh`, or any live service.
+- **S8 — 5-Minute OSS Onboarding, Prototype Cleanup & Launch README:**
+  - *Given* a fresh self-hoster clones the repo, *when* they run `npm run setup` (`./scripts/setup.sh`, falling back cleanly to Docker `--network=none` when host `node` or `agent/node_modules` is absent and failing closed with exit `2` on invalid `--project-dir`), *then* it creates `.env` atomically (mode `0600`, shell-safe single-quoting, auto-generating `RESTIC_PASSWORD` and optional `MCP_AUTH_TOKEN`, never overwriting an existing `.env` without `--force`), seeds `vault/` (`SOUL.md`, `USER.md`, `Inbox.md`, `09-Goals/Goals.md`) only if absent (refusing symlinks and preserving existing personal files even with `--force`), redacts all secrets in logs, and prints exact next steps.
+  - *Given* someone reads `README.md`, *when* they inspect the quickstart, architecture, security invariants, and daily loops, *then* it accurately documents `LLM_CHAIN`, `none|ics|caldav|google`, read-only `IMAP` dropbox, encrypted Restic backups (`local-only` vs `offsite`), Telegram Dropzone, Desktop `/mcp`, `eval:model`, and EU-hosted waitlist with zero personal data or insecure `0.0.0.0` guidance.
+  - *Given* obsolete prototype leftovers (`n8n/inbox_webhook.json`, `docs/archive/implementation_plan_v1.md`, `docs/kairos-architecture.html`) were deleted, *when* `verify.sh` runs, *then* zero broken references remain in code, `docker-compose.yml`, or scripts.
+
+*All planned slices `S0`–`S8` are complete. Ready for Stage 1 Founder Dogfooding (≥5 active useful days/week for 2 consecutive weeks) and Stage 2 Open-Source Launch.*
 
 ### Upcoming Slices (Rolling-Wave Outline)
 - **S3 (Telegram Dropzone):** SQLite `pending_actions` table + inline `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons surviving container restarts; zero-tool (`functionDeclarations: []`) structured extraction for PDFs, photos, voice notes, and forwarded messages; confirm-vs-ignore telemetry in `/status`.

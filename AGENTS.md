@@ -13,6 +13,7 @@
   - `db.ts` — `KairosDb` (`node:sqlite` `DatabaseSync`) for reminders, briefing agenda, briefing runs, `action_ledger`, `pending_actions` (atomic 1-tap confirmations), capped chat history, dogfood telemetry, and KV state.
   - `llm.ts` — Multi-model `LLM_CHAIN` router (`createMultiModelLlmClient`), `OpenAiCompatibleLlmClient` (OpenAI/Ollama), canonical `chat_turns` translator (`translateContentsToOpenAiMessages` stripping `thought`/`thoughtSignature`), `core`/`full` tool profiles, secret scrubbing (`scrubLlmSecrets`), legacy `ResilientLlmClient`/`createGeminiLlmClient`, and `ScriptedFakeLlmClient`.
   - `evalModel.ts` — Non-destructive `npm run eval:model` readiness suite running 5 golden checks in `os.tmpdir()` + `:memory:` SQLite.
+  - `setup.ts` — Interactive & `--non-interactive` 5-minute onboarding CLI (`npm run setup` / `scripts/setup.sh`) writing atomic `0600` `.env`, auto-generating `RESTIC_PASSWORD` & optional `MCP_AUTH_TOKEN`, seeding `vault/` from `vault.example/` without overwriting personal files.
   - `google.ts` — Google Calendar v3 helpers (`buildCalendarEventResource`, OAuth verification, CRUD).
   - `providers/calendar/` — `CalendarProvider` interface, `DisabledCalendarProvider` (`none`), `GoogleCalendarProvider` (`google`), read-only `IcsCalendarProvider` (`ics.ts`: HTTPS-only DNS-pinned fetch, 5 MB cap, RRULE expansion, stale-cache fallback), and two-way `CaldavCalendarProvider` (`caldav.ts`: `tsdav`, exact-origin lock, DNS-pinned HTTPS, RFC 5545 CRUD with CRLF defense & partial update merging).
   - `tools/` — Tool registry (`index.ts`) and domain tool modules (`vaultTools.ts`, `stateTools.ts`, `calendarTools.ts`, `webTools.ts`).
@@ -24,6 +25,7 @@
   - `mcp.ts` — Authenticated local/Tailscale-only JSON-RPC MCP server (`/mcp`, min 16-char Bearer token, timing-safe auth, Host/Origin defense, `surface='mcp'` audit logging, read-only calendar, zero web-fetch tools).
   - `bot.ts` — Extracted Telegraf factory (`createKairosBot`) supporting offline `callApiOverride` and `downloadFileOverride` Digital-Twin testing via `bot.handleUpdate`, plus Dropzone handlers, `USER.md` approvals, and telemetry in `/status`.
   - `vault.example/` — Clean starter templates (`SOUL.example.md`, `USER.example.md`, `Inbox.example.md`, `Goals.example.md`) with zero personal data.
+  - `README.md` & root `package.json` — Launch documentation and top-level scripts (`setup`, `verify`, `deploy`, `eval:model`, `backup`).
   - `index.ts` — Slim entrypoint wiring config, providers, cron schedulers, and local `/health`.
   - `regression.test.ts` — 3-tier unit, adversarial security, golden replay, and Telegraf Digital-Twin tests (`node:test`).
 - **Agentic harness:**

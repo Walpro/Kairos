@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as dotenv from 'dotenv';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
@@ -84,6 +85,11 @@ import {
   type CalendarProvider,
 } from './providers/calendar';
 import { buildSystemInstruction, runAgentTurn, stripSpoofedReceipts } from './runtime';
+import {
+  formatEnvAssignment,
+  parseSetupCliArgs,
+  runKairosSetup,
+} from './setup';
 import {
   buildUserProfileCallbackData,
   commitUserProfileDecision,
@@ -5458,4 +5464,393 @@ test('S7 Audit Regressions: pre-URL octal/hex IPv4, exact-origin BasicAuth lock,
   assert.match(unfolded, /RRULE:FREQ=WEEKLY/, 'Must preserve master RRULE');
   assert.match(unfolded, /SEQUENCE:3/, 'Must increment master SEQUENCE (2 -> 3), not override (99)');
   assert.doesNotMatch(unfolded, /OVERRIDE_DESC_MUST_NOT_LEAK/);
+});
+
+test('S8 Unit: runKairosSetup creates 0600 .env, auto-generates secrets, seeds vault/, redacts logs, and preserves vault on --force', async () => {
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-s8-unit-'));
+  try {
+    // 1. Non-interactive setup with --enable-mcp
+    const logs: string[] = [];
+    const secretBotToken = '123456789:AA_DUMMY_TEST_TOKEN_DO_NOT_LOG';
+    const secretGeminiKey = 'AIza_DUMMY_TEST_KEY_VALUE';
+    const res1 = await runKairosSetup({
+      projectDir: projDir,
+      nonInteractive: true,
+      logFn: (l) => logs.push(l),
+      answers: {
+        telegramBotToken: secretBotToken,
+        allowedTelegramUserIds: '123456, 789012',
+        timezone: 'Europe/Berlin',
+        geminiApiKey: secretGeminiKey,
+        enableMcp: true,
+      },
+    });
+
+    assert.equal(res1.envMode, 0o600);
+    assert.equal(fs.statSync(res1.envPath).mode & 0o777, 0o600);
+    assert.equal(res1.createdVaultFiles.length, 4);
+    assert.ok(fs.existsSync(path.join(projDir, 'vault', 'SOUL.md')));
+    assert.ok(fs.existsSync(path.join(projDir, 'vault', 'USER.md')));
+    assert.ok(fs.existsSync(path.join(projDir, 'vault', 'Inbox.md')));
+    assert.ok(fs.existsSync(path.join(projDir, 'vault', '09-Goals', 'Goals.md')));
+
+    const parsedEnv = dotenv.parse(fs.readFileSync(res1.envPath, 'utf8'));
+    assert.match(parsedEnv.RESTIC_PASSWORD, /^[0-9a-f]{64}$/);
+    assert.match(parsedEnv.MCP_AUTH_TOKEN, /^[0-9a-f]{48}$/);
+    assert.equal(parsedEnv.ALLOWED_TELEGRAM_USER_IDS, '123456,789012');
+
+    // Secret values never printed to logs
+    const joinedLogs = logs.join('\n');
+    assert.doesNotMatch(joinedLogs, new RegExp(secretBotToken));
+    assert.doesNotMatch(joinedLogs, new RegExp(secretGeminiKey));
+    assert.doesNotMatch(joinedLogs, new RegExp(parsedEnv.RESTIC_PASSWORD));
+    assert.doesNotMatch(joinedLogs, new RegExp(parsedEnv.MCP_AUTH_TOKEN));
+
+    // Parses cleanly through loadConfig()
+    const cfg = loadConfig(parsedEnv);
+    assert.equal(cfg.telegramBotToken, secretBotToken);
+    assert.equal(cfg.allowedTelegramUserIds.size, 2);
+    assert.equal(isMcpTokenConfigured(cfg.mcpAuthToken), true);
+
+    // 2. Re-running without --force refuses to overwrite .env
+    await assert.rejects(
+      () =>
+        runKairosSetup({
+          projectDir: projDir,
+          nonInteractive: true,
+          logFn: () => {},
+          answers: { telegramBotToken: 'other' },
+        }),
+      /already exists/i
+    );
+
+    // 3. Re-running WITH --force updates .env (still 0600) while preserving custom vault files
+    const customGoal = '# My Custom Personal Goals\n- Run a marathon\n';
+    fs.writeFileSync(path.join(projDir, 'vault', '09-Goals', 'Goals.md'), customGoal, 'utf8');
+    const res2 = await runKairosSetup({
+      projectDir: projDir,
+      nonInteractive: true,
+      force: true,
+      logFn: () => {},
+      answers: {
+        telegramBotToken: 'updated-token',
+        allowedTelegramUserIds: '123456',
+        timezone: 'UTC',
+      },
+    });
+    assert.equal(res2.envMode, 0o600);
+    assert.equal(res2.createdVaultFiles.length, 0);
+    assert.equal(res2.preservedVaultFiles.length, 4);
+    assert.equal(
+      fs.readFileSync(path.join(projDir, 'vault', '09-Goals', 'Goals.md'), 'utf8'),
+      customGoal
+    );
+
+    // 4. Interactive promptFn collects answers and CLI flag parser parses --enable-mcp / --llm-chain
+    const parsedCli = parseSetupCliArgs([
+      '--non-interactive',
+      '--enable-mcp',
+      '--llm-chain=ollama:qwen2.5:3b@core',
+      '--allowed-users',
+      '123456',
+    ]);
+    assert.equal(parsedCli.options.nonInteractive, true);
+    assert.equal(parsedCli.options.answers?.enableMcp, true);
+    assert.equal(parsedCli.options.answers?.llmChain, 'ollama:qwen2.5:3b@core');
+
+    const interactiveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-s8-int-'));
+    try {
+      const promptReplies: Record<string, string> = {
+        'Telegram bot token': 'int-bot-tok',
+        'Allowed Telegram': '555555',
+        'Timezone': 'America/New_York',
+        'Enable authenticated': 'y',
+      };
+      const intRes = await runKairosSetup({
+        projectDir: interactiveDir,
+        logFn: () => {},
+        promptFn: async (q, def) => {
+          for (const [k, v] of Object.entries(promptReplies)) {
+            if (q.includes(k)) return v;
+          }
+          return def || '';
+        },
+      });
+      const intEnv = dotenv.parse(fs.readFileSync(intRes.envPath, 'utf8'));
+      assert.equal(intEnv.TELEGRAM_BOT_TOKEN, 'int-bot-tok');
+      assert.equal(intEnv.TIMEZONE, 'America/New_York');
+      assert.equal(isMcpTokenConfigured(intEnv.MCP_AUTH_TOKEN), true);
+    } finally {
+      fs.rmSync(interactiveDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(projDir, { recursive: true, force: true });
+  }
+});
+
+test('S8 Security: setup rejects env/shell injection, quotes metachars, blocks symlinks, and enforces input validation', async () => {
+  // 1. Single-quote shell metacharacters so Bash `source .env` never executes $(...) or backticks
+  assert.equal(formatEnvAssignment('CALDAV_PASSWORD', 'safe123'), 'CALDAV_PASSWORD=safe123');
+  assert.equal(
+    formatEnvAssignment('CALDAV_PASSWORD', 'p@ss $(touch /tmp/pwn) `id` #comment'),
+    "CALDAV_PASSWORD='p@ss $(touch /tmp/pwn) `id` #comment'"
+  );
+
+  // 2. Reject CR/LF/NUL/single-quote injection
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-s8-sec-'));
+  try {
+    await assert.rejects(
+      () =>
+        runKairosSetup({
+          projectDir: tmpDir,
+          nonInteractive: true,
+          logFn: () => {},
+          answers: { telegramBotToken: 'tok\nALLOWED_TELEGRAM_USER_IDS=999' },
+        }),
+      /control character/i
+    );
+    await assert.rejects(
+      () =>
+        runKairosSetup({
+          projectDir: tmpDir,
+          nonInteractive: true,
+          logFn: () => {},
+          answers: { caldavPassword: "pw' ; touch /tmp/pwn" },
+        }),
+      /Single quotes/i
+    );
+    await assert.rejects(
+      () =>
+        runKairosSetup({
+          projectDir: tmpDir,
+          nonInteractive: true,
+          logFn: () => {},
+          answers: { allowedTelegramUserIds: 'not-a-number' },
+        }),
+      /ALLOWED_TELEGRAM_USER_IDS/i
+    );
+    await assert.rejects(
+      () =>
+        runKairosSetup({
+          projectDir: tmpDir,
+          nonInteractive: true,
+          logFn: () => {},
+          answers: { enableMcp: true, mcpAuthToken: 'too-short' },
+        }),
+      /at least 16/i
+    );
+
+    // 3. Refuse symlink .env
+    const outsideTarget = path.join(tmpDir, 'outside.env');
+    fs.writeFileSync(outsideTarget, 'ORIGINAL=1\n', 'utf8');
+    const symEnvDir = path.join(tmpDir, 'sym-env');
+    fs.mkdirSync(symEnvDir);
+    fs.symlinkSync(outsideTarget, path.join(symEnvDir, '.env'));
+    await assert.rejects(
+      () =>
+        runKairosSetup({
+          projectDir: symEnvDir,
+          nonInteractive: true,
+          force: true,
+          logFn: () => {},
+          answers: { telegramBotToken: 'tok' },
+        }),
+      /symlink/i
+    );
+    assert.equal(fs.readFileSync(outsideTarget, 'utf8'), 'ORIGINAL=1\n');
+
+    // 4. Refuse symlink vault/USER.md
+    const symVaultDir = path.join(tmpDir, 'sym-vault');
+    fs.mkdirSync(path.join(symVaultDir, 'vault'), { recursive: true });
+    fs.symlinkSync(outsideTarget, path.join(symVaultDir, 'vault', 'USER.md'));
+    await assert.rejects(
+      () =>
+        runKairosSetup({
+          projectDir: symVaultDir,
+          nonInteractive: true,
+          logFn: () => {},
+          answers: { telegramBotToken: 'tok' },
+        }),
+      /symlink/i
+    );
+
+    // 5. Refuse symlink vault.example/ directory & redact RESTIC_REPOSITORY credentials in logs
+    const symExDir = path.join(tmpDir, 'sym-ex');
+    fs.mkdirSync(symExDir, { recursive: true });
+    fs.symlinkSync(tmpDir, path.join(symExDir, 'vault.example'));
+    await assert.rejects(
+      () =>
+        runKairosSetup({
+          projectDir: symExDir,
+          nonInteractive: true,
+          logFn: () => {},
+          answers: { telegramBotToken: 'tok' },
+        }),
+      /symlink/i
+    );
+
+    const credDir = path.join(tmpDir, 'cred-log');
+    const credLogs: string[] = [];
+    await runKairosSetup({
+      projectDir: credDir,
+      nonInteractive: true,
+      logFn: (l) => credLogs.push(l),
+      answers: {
+        telegramBotToken: 'tok',
+        resticRepository: 'rest:https://alice:SuperSecretRepoPw@backup.example.com/repo',
+      },
+    });
+    assert.doesNotMatch(credLogs.join('\n'), /SuperSecretRepoPw/);
+    assert.match(credLogs.join('\n'), /\[REDACTED\]/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('S8 Digital Twin: Day-0 setup -> loadConfig -> live bot (/start, /status, /briefing) & MCP server', async () => {
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-s8-dt-'));
+  const db = new KairosDb(':memory:');
+  const authorizedId = 123456789;
+  const fixedNow = new Date('2026-12-26T09:00:00Z');
+
+  try {
+    // Seed custom vault.example/ templates to verify setup copies from projectDir/vault.example/
+    const exDir = path.join(projDir, 'vault.example');
+    fs.mkdirSync(exDir, { recursive: true });
+    fs.writeFileSync(path.join(exDir, 'SOUL.example.md'), '# Day0 Soul\nBe crisp.\n', 'utf8');
+    fs.writeFileSync(path.join(exDir, 'USER.example.md'), '# Day0 User\n- Prefers coffee.\n', 'utf8');
+    fs.writeFileSync(path.join(exDir, 'Inbox.example.md'), '# Inbox\n---\n- [ ] First onboarding task\n', 'utf8');
+    fs.writeFileSync(path.join(exDir, 'Goals.example.md'), '# Goals\n- Ship personal AI hub\n', 'utf8');
+
+    const setupRes = await runKairosSetup({
+      projectDir: projDir,
+      nonInteractive: true,
+      logFn: () => {},
+      answers: {
+        telegramBotToken: 'dummy-day0-bot-token',
+        allowedTelegramUserIds: String(authorizedId),
+        timezone: 'Europe/Berlin',
+        llmChain: 'ollama:qwen2.5:3b-instruct-q4_K_M',
+        enableMcp: true,
+      },
+    });
+
+    const parsedEnv = dotenv.parse(fs.readFileSync(setupRes.envPath, 'utf8'));
+    const cfg = loadConfig(parsedEnv);
+    const vaultDir = path.join(projDir, 'vault');
+    const mcpEnabled = isMcpTokenConfigured(cfg.mcpAuthToken);
+    assert.equal(mcpEnabled, true);
+    assert.equal(cfg.modelChainLabel, 'ollama:qwen2.5:3b-instruct-q4_K_M (core)');
+
+    const mcpServer = createKairosMcpServer({
+      authToken: cfg.mcpAuthToken,
+      vaultDir,
+      timezone: cfg.timezone,
+      db,
+      calendarProvider: new DisabledCalendarProvider(),
+    });
+    await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', () => resolve()));
+    const mcpPort = (mcpServer.address() as any).port;
+
+    let capturedBriefingPrompt = '';
+    let capturedChatSystem = '';
+    const calls: TelegramApiCall[] = [];
+    const { bot } = createKairosBot({
+      allowedTelegramUserIds: cfg.allowedTelegramUserIds,
+      vaultDir,
+      timezone: cfg.timezone,
+      db,
+      llm: new ScriptedFakeLlmClient((params) => {
+        if (params.systemInstruction.includes('Morning Briefing')) {
+          capturedBriefingPrompt = `${params.systemInstruction}\n${JSON.stringify(params.contents)}`;
+        } else {
+          capturedChatSystem = params.systemInstruction;
+        }
+        return {
+          text: 'Good morning! Focus on: Ship personal AI hub.',
+          functionCalls: [],
+          rawModelContent: { role: 'model', parts: [{ text: 'Good morning!' }] },
+          modelUsed: 'ollama:qwen2.5:3b-instruct-q4_K_M',
+        };
+      }),
+      tools: createTestRegistry(vaultDir, db),
+      calendarProvider: new DisabledCalendarProvider(),
+      modelChainLabel: cfg.modelChainLabel,
+      mcpStatusLabel: `✅ enabled (port ${mcpPort}, localhost/Tailscale)`,
+      nowFn: () => fixedNow,
+      callApiOverride: async (method, payload) => {
+        calls.push({ method, payload });
+        if (method === 'getMe') {
+          return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_day0_bot' };
+        }
+        return true;
+      },
+    });
+
+    const sendCmd = (id: number, text: string) =>
+      bot.handleUpdate({
+        update_id: id,
+        message: {
+          message_id: id,
+          date: Math.floor(fixedNow.getTime() / 1000),
+          chat: { id: authorizedId, type: 'private' as const },
+          from: { id: authorizedId, is_bot: false, first_name: 'Owner' },
+          text,
+          entities: [{ offset: 0, length: text.split(' ')[0].length, type: 'bot_command' as const }],
+        },
+      } as any);
+
+    try {
+      await sendCmd(1, '/start');
+      await sendCmd(2, '/status');
+      const statusText = String(calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text);
+      assert.match(statusText, /ollama:qwen2\.5:3b-instruct-q4_K_M \(core\)/);
+      assert.match(statusText, /MCP server: ✅ enabled/);
+      assert.match(statusText, /Open Inbox items: 1/);
+
+      await sendCmd(3, '/briefing');
+      assert.match(capturedBriefingPrompt, /First onboarding task/);
+      assert.match(capturedBriefingPrompt, /Ship personal AI hub/);
+      assert.match(capturedBriefingPrompt, /Prefers coffee\./);
+      const briefingText = String(calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text);
+      assert.match(briefingText, /Ship personal AI hub/);
+
+      // Normal chat turn loads seeded SOUL.md + USER.md
+      await bot.handleUpdate({
+        update_id: 4,
+        message: {
+          message_id: 4,
+          date: Math.floor(fixedNow.getTime() / 1000),
+          chat: { id: authorizedId, type: 'private' as const },
+          from: { id: authorizedId, is_bot: false, first_name: 'Owner' },
+          text: 'Good morning',
+        },
+      } as any);
+      assert.match(capturedChatSystem, /Day0 Soul/);
+      assert.match(capturedChatSystem, /Prefers coffee\./);
+
+      // Verify MCP server actually serves seeded USER.md using the setup-generated Bearer token
+      const mcpRes = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.mcpAuthToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'resources/read',
+          params: { uri: 'kairos://vault/USER.md' },
+        }),
+      });
+      assert.equal(mcpRes.status, 200);
+      const mcpJson: any = await mcpRes.json();
+      assert.match(String(mcpJson.result.contents[0].text), /Prefers coffee\./);
+    } finally {
+      await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    }
+  } finally {
+    db.close();
+    fs.rmSync(projDir, { recursive: true, force: true });
+  }
 });
