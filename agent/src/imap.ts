@@ -152,7 +152,10 @@ export function scrubImapSecrets(raw: string, secrets: Array<string | undefined>
     }
   }
   out = out
-    .replace(/\bLOGIN\s+(?:"(?:\\.|[^"])*"|\S+)\s+(?:"(?:\\.|[^"])*"|\S+)/gi, 'LOGIN [REDACTED] [REDACTED]')
+    .replace(
+      /\bLOGIN\s+(?:"(?:\\.|[^"\\])*"|\S+)\s+(?:"(?:\\.|[^"\\])*"|\S+)/gi,
+      'LOGIN [REDACTED] [REDACTED]'
+    )
     .replace(/\bAUTHENTICATE\s+PLAIN\s+\S+/gi, 'AUTHENTICATE PLAIN [REDACTED]')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, 'sk-[REDACTED]')
@@ -302,7 +305,7 @@ export function parseImapConfig(env: NodeJS.ProcessEnv = process.env): ImapConfi
 export function isSenderAllowed(fromAddress: string | undefined, allowedSenders: string[]): boolean {
   if (allowedSenders.length === 0) return true;
   const normalized = (fromAddress || '').trim().toLowerCase();
-  if (!normalized) return false;
+  if (!normalized || !/^[^@\s<>]+@[^@\s<>]+$/.test(normalized)) return false;
   for (const rule of allowedSenders) {
     if (rule.startsWith('@')) {
       if (normalized.endsWith(rule)) return true;
@@ -569,30 +572,35 @@ export function extractEmailAddresses(rawHeaders: string[]): {
   const display = decodeRfc2047(firstBounded).trim();
   const addresses: string[] = [];
   const seen = new Set<string>();
+  const addAddr = (raw: string) => {
+    const addr = raw.trim().toLowerCase();
+    if (addr && !seen.has(addr)) {
+      seen.add(addr);
+      addresses.push(addr);
+    }
+  };
 
   for (const rawHeader of rawHeaders) {
     const bounded = (rawHeader || '').slice(0, MAX_FROM_HEADER_CHARS);
     const cleaned = stripQuotedAndEncodedDisplayNames(bounded);
-    const angleRe = /<([^<>@\s]+@[^<>@\s]+)>/g;
-    let foundAngle = false;
+    const angleRe = /<([^<>]+)>/g;
+    const withoutMatchedAngles = cleaned.replace(angleRe, (_full, innerRaw: string) => {
+      const inner = innerRaw.trim();
+      if (!inner.includes('@')) return ' ';
+      if (/^[^@\s]+@[^@\s]+$/.test(inner)) {
+        addAddr(inner);
+      } else {
+        // Fail-closed: always preserve malformed/multi-@/whitespace angle-addrs so sender allowlist blocks them
+        const subMatches = inner.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+        for (const s of subMatches) addAddr(s);
+        addAddr(inner);
+      }
+      return ' ';
+    });
+    const bareRe = /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
     let m: RegExpExecArray | null;
-    while ((m = angleRe.exec(cleaned)) !== null) {
-      foundAngle = true;
-      const addr = m[1].trim().toLowerCase();
-      if (addr && !seen.has(addr)) {
-        seen.add(addr);
-        addresses.push(addr);
-      }
-    }
-    if (!foundAngle) {
-      const bareRe = /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
-      while ((m = bareRe.exec(cleaned)) !== null) {
-        const addr = m[1].trim().toLowerCase();
-        if (addr && !seen.has(addr)) {
-          seen.add(addr);
-          addresses.push(addr);
-        }
-      }
+    while ((m = bareRe.exec(withoutMatchedAngles)) !== null) {
+      addAddr(m[1]);
     }
   }
 

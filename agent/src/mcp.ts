@@ -6,7 +6,7 @@ import type { CalendarProvider } from './providers/calendar';
 import { safeVaultPath } from './security';
 import { ToolRegistry } from './tools';
 import { createStateTools } from './tools/stateTools';
-import { createVaultTools, ensureInboxExists } from './tools/vaultTools';
+import { createVaultTools } from './tools/vaultTools';
 import { readUserProfileMarkdown } from './userProfile';
 
 export const MIN_MCP_TOKEN_LENGTH = 16;
@@ -35,6 +35,14 @@ export function verifyMcpBearerAuth(
   return crypto.timingSafeEqual(providedHash, expectedHash);
 }
 
+const MAX_MCP_BATCH_SIZE = 20;
+
+function isValidPortString(portStr: string): boolean {
+  if (!/^[1-9]\d{0,4}$/.test(portStr)) return false;
+  const port = Number(portStr);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 function extractHostWithoutPort(rawHost: string): string | null {
   const trimmed = rawHost.trim().toLowerCase();
   if (!trimmed) return null;
@@ -44,13 +52,13 @@ function extractHostWithoutPort(rawHost: string): string | null {
     if (closeIdx === -1) return null;
     const host = trimmed.slice(1, closeIdx);
     const tail = trimmed.slice(closeIdx + 1);
-    if (tail && !/^:\d{1,5}$/.test(tail)) return null;
+    if (tail && (!tail.startsWith(':') || !isValidPortString(tail.slice(1)))) return null;
     return host;
   }
 
   const parts = trimmed.split(':');
   if (parts.length > 2) return null;
-  if (parts.length === 2 && !/^\d{1,5}$/.test(parts[1])) return null;
+  if (parts.length === 2 && !isValidPortString(parts[1])) return null;
   return parts[0];
 }
 
@@ -59,10 +67,12 @@ export function isLocalOrTailscaleHostname(rawHostname: string): boolean {
   if (!host || host.endsWith('.')) return false;
   if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
 
-  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  const ipv4Match =
+    /^(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\.(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\.(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\.(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])$/.exec(
+      host
+    );
   if (!ipv4Match) return false;
-  const octets = ipv4Match.slice(1).map(Number);
-  if (octets.some((n) => n < 0 || n > 255)) return false;
+  const octets = host.split('.').map(Number);
   // Tailscale CGNAT range 100.64.0.0/10
   return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
 }
@@ -111,7 +121,6 @@ export function createMcpToolRegistry(deps: Omit<KairosMcpDeps, 'authToken' | 'n
   registry.registerAll(
     createVaultTools(deps.vaultDir, {
       db: deps.db,
-      onUserProfileProposalCreated: deps.onUserProfileProposalCreated,
     })
   );
 
@@ -190,15 +199,12 @@ export function createMcpToolRegistry(deps: Omit<KairosMcpDeps, 'authToken' | 'n
     execute: async (args) => {
       const rawLimit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 20;
       const limit = Math.max(1, Math.min(100, Math.floor(rawLimit)));
-      const rows = deps.db.listRecentVerifiedActions(limit);
       const surfaceFilter =
         typeof args.surface === 'string' && args.surface.trim()
           ? args.surface.trim().toLowerCase()
-          : null;
-      const filtered = surfaceFilter
-        ? rows.filter((r) => r.surface.toLowerCase() === surfaceFilter)
-        : rows;
-      return { result: JSON.stringify(filtered, null, 2) };
+          : undefined;
+      const rows = deps.db.listRecentVerifiedActions(limit, undefined, surfaceFilter);
+      return { result: JSON.stringify(rows, null, 2) };
     },
   });
 
@@ -375,7 +381,6 @@ export function createKairosMcpServer(deps: KairosMcpDeps): http.Server {
             };
           }
           if (uri === 'kairos://vault/Inbox.md') {
-            ensureInboxExists(deps.vaultDir);
             return {
               jsonrpc: '2.0',
               id,
@@ -404,7 +409,7 @@ export function createKairosMcpServer(deps: KairosMcpDeps): http.Server {
           return {
             jsonrpc: '2.0',
             id,
-            error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+            error: { code: -32002, message: `Resource not found: ${uri}` },
           };
         } catch (err: any) {
           return {
@@ -443,6 +448,7 @@ export function createKairosMcpServer(deps: KairosMcpDeps): http.Server {
           chatId: targetChatId,
           timezone: deps.timezone,
           now,
+          sourceKind: 'mcp',
         });
         if (execResult.receipt) {
           deps.db.recordVerifiedAction({
@@ -503,8 +509,11 @@ export function createKairosMcpServer(deps: KairosMcpDeps): http.Server {
       return;
     }
 
-    const contentType = String(req.headers['content-type'] || '').toLowerCase();
-    if (!contentType.includes('application/json')) {
+    const mediaType = String(req.headers['content-type'] || '')
+      .toLowerCase()
+      .split(';')[0]
+      .trim();
+    if (mediaType !== 'application/json') {
       writeJson(res, 415, { error: 'Content-Type must be application/json' });
       return;
     }
@@ -544,6 +553,17 @@ export function createKairosMcpServer(deps: KairosMcpDeps): http.Server {
           jsonrpc: '2.0',
           id: null,
           error: { code: -32600, message: 'Invalid Request' },
+        });
+        return;
+      }
+      if (parsed.length > MAX_MCP_BATCH_SIZE) {
+        writeJson(res, 400, {
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32600,
+            message: `Batch size exceeds maximum of ${MAX_MCP_BATCH_SIZE}`,
+          },
         });
         return;
       }

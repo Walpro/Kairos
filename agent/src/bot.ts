@@ -100,6 +100,10 @@ function scrubBotToken(text: string, botToken: string): string {
   let out = text;
   if (botToken) {
     out = out.split(botToken).join('[REDACTED_TOKEN]');
+    const encoded = encodeURIComponent(botToken);
+    if (encoded && encoded !== botToken) {
+      out = out.split(encoded).join('[REDACTED_TOKEN]');
+    }
   }
   return out.replace(/\/bot[^/\s]+/gi, '/bot[REDACTED]');
 }
@@ -497,8 +501,9 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     try {
       await deliverMorningBriefingToChat(chatId);
     } catch (err: any) {
-      console.error('[Briefing] Manual /briefing error:', err);
-      await ctx.reply(`Failed to send briefing: ${err?.message || String(err)}`);
+      const safeErr = scrubBotToken(err?.message || String(err), token);
+      console.error('[Briefing] Manual /briefing error:', safeErr);
+      await ctx.reply(`Failed to send briefing: ${safeErr}`);
     }
   });
 
@@ -850,9 +855,10 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
         `--- COMPLETE (model=${result.modelUsed}, hops=${result.hopCount}, receipts=${result.receipts.length}) ---`
       );
     } catch (err: any) {
-      console.error('Agent Turn Error:', err);
+      const safeErr = scrubBotToken(err?.message || String(err), token);
+      console.error('Agent Turn Error:', safeErr);
       await ctx.reply(
-        `I hit an error while reaching the AI models (${err?.message || 'unknown error'}). No unverified actions were taken.`
+        `I hit an error while reaching the AI models (${safeErr || 'unknown error'}). No unverified actions were taken.`
       );
     }
   });

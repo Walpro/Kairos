@@ -813,6 +813,7 @@ export function parseIcsCalendar(
   secretUrls: string[] = []
 ): ParsedIcsCalendar {
   activeIcuProbesRemaining = MAX_ICU_TZ_PROBES_PER_PARSE;
+  try {
   const safeDefaultTz = isValidIanaTimezone(defaultTimezone) ? defaultTimezone : 'UTC';
   const unfolded = icsText.replace(/^\uFEFF/, '').replace(/\r?\n[ \t]/g, '');
   const lines = unfolded.split(/\r?\n/);
@@ -1052,6 +1053,9 @@ export function parseIcsCalendar(
   }
 
   return { calendarName, calendarTimezone, events };
+  } finally {
+    activeIcuProbesRemaining = MAX_ICU_TZ_PROBES_PER_PARSE;
+  }
 }
 
 interface DayTuple {

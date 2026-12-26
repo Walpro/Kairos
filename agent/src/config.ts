@@ -100,7 +100,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     Number.isInteger(mcpPortRaw) && mcpPortRaw > 0 && mcpPortRaw <= 65535 ? mcpPortRaw : 8787;
 
   const rawBind = (env.MCP_BIND_HOST || '127.0.0.1').trim();
-  const isTailscaleBind = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(rawBind);
+  const isTailscaleBind =
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\.(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])$/.test(
+      rawBind
+    );
   const mcpBindHost =
     rawBind === '127.0.0.1' || rawBind === '::1' || rawBind === '0.0.0.0' || isTailscaleBind
       ? rawBind

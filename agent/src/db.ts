@@ -540,25 +540,34 @@ export class KairosDb {
     };
   }
 
-  listRecentVerifiedActions(limit: number = 10, chatId?: string): ActionLedgerRow[] {
-    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+  listRecentVerifiedActions(
+    limit: number = 10,
+    chatId?: string,
+    surface?: string
+  ): ActionLedgerRow[] {
+    const finiteLimit = Number.isFinite(limit) ? limit : 10;
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(finiteLimit)));
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
     if (chatId) {
-      return this.db
-        .prepare(
-          `SELECT * FROM action_ledger
-           WHERE chat_id = ?
-           ORDER BY id DESC
-           LIMIT ?`
-        )
-        .all(String(chatId), safeLimit) as unknown as ActionLedgerRow[];
+      conditions.push('chat_id = ?');
+      params.push(String(chatId));
     }
+    const cleanSurface = surface?.trim();
+    if (cleanSurface) {
+      conditions.push('LOWER(surface) = LOWER(?)');
+      params.push(cleanSurface);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    params.push(safeLimit);
     return this.db
       .prepare(
         `SELECT * FROM action_ledger
+         ${whereClause}
          ORDER BY id DESC
          LIMIT ?`
       )
-      .all(safeLimit) as unknown as ActionLedgerRow[];
+      .all(...params) as unknown as ActionLedgerRow[];
   }
 
   countVerifiedActionsSince(sinceMs: number): number {
@@ -685,6 +694,16 @@ export class KairosDb {
       .prepare('SELECT * FROM pending_actions WHERE id = ?')
       .get(id) as unknown as PendingActionRow | undefined;
     return row ?? null;
+  }
+
+  listPendingActions(chatId: string, kind: string): PendingActionRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM pending_actions
+         WHERE chat_id = ? AND kind = ? AND status = 'pending'
+         ORDER BY id ASC`
+      )
+      .all(String(chatId), kind) as unknown as PendingActionRow[];
   }
 
   listUndeliveredPendingActions(

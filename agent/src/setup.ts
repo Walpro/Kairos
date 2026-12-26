@@ -713,7 +713,7 @@ export async function runKairosSetup(options: SetupOptions): Promise<SetupResult
     log(`• OPENAI_API_KEY: ${secretStatus(validated.openaiApiKey, 'OPENAI_API_KEY')}`);
     log(`• CALENDAR_BACKEND: ${validated.calendarBackend}`);
     log(`• MCP_AUTH_TOKEN: ${secretStatus(validated.mcpAuthToken, 'MCP_AUTH_TOKEN')}`);
-    const safeResticRepo = validated.resticRepository.replace(/:\/\/[^/@\s]+@/, '://[REDACTED]@');
+    const safeResticRepo = validated.resticRepository.replace(/:\/\/[^/?#\s]+@/, '://[REDACTED]@');
     log(`• RESTIC_REPOSITORY: ${safeResticRepo}`);
     log(`• RESTIC_PASSWORD: ${secretStatus(validated.resticPassword, 'RESTIC_PASSWORD')}`);
     log(

@@ -4,6 +4,7 @@ export interface ToolContext {
   chatId: string;
   timezone: string;
   now: Date;
+  sourceKind?: string;
 }
 
 export interface ToolExecutionResult {

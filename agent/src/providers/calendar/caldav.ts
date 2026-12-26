@@ -1,5 +1,6 @@
 import * as crypto from 'crypto';
 import * as https from 'https';
+import * as net from 'net';
 import { DAVClient, ensureTrailingSlash, type DAVCalendar, type DAVCalendarObject } from 'tsdav';
 import {
   isValidYmd,
@@ -153,8 +154,21 @@ export function scrubCaldavSecrets(
   return out;
 }
 
+function hasBackslashBeforePath(rawUrl: string): boolean {
+  if (/[\x00-\x1F\x7F]/.test(rawUrl)) return true;
+  const trimmed = rawUrl.trim();
+  const schemeMatch = /^[A-Za-z][A-Za-z0-9+.-]*:(.*)$/.exec(trimmed);
+  if (!schemeMatch) return false;
+  const beforeQuery = schemeMatch[1].split(/[?#]/, 1)[0];
+  const leadingDelims = /^[/\\]+/.exec(beforeQuery)?.[0] || '';
+  if (leadingDelims.includes('\\')) return true;
+  const stripped = beforeQuery.replace(/^\/+/, '');
+  const authority = stripped.split('/', 1)[0];
+  return authority.includes('\\');
+}
+
 function extractRawHostBeforeUrlParse(rawUrl: string): string | null {
-  const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/?#]+)/.exec(rawUrl.trim());
+  const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/*([^/?#\\]+)/.exec(rawUrl.trim());
   if (!m) return null;
   let authority = m[1];
   const atIdx = authority.lastIndexOf('@');
@@ -171,7 +185,7 @@ function extractRawHostBeforeUrlParse(rawUrl: string): string | null {
 }
 
 function isNonCanonicalNumericIpv4(rawHost: string): boolean {
-  const h = rawHost.trim().toLowerCase();
+  const h = rawHost.trim().toLowerCase().replace(/\.$/, '');
   if (!h || h.startsWith('[')) return false;
   // Single integer (decimal or hex), e.g. 2130706433 or 0x7f000001
   if (/^(?:0x[0-9a-f]+|\d+)$/i.test(h)) return true;
@@ -211,6 +225,16 @@ export function parseCaldavConfig(env: NodeJS.ProcessEnv = process.env): CaldavC
   }
 
   // Validate raw host BEFORE WHATWG new URL() normalizes octal/hex/integer IPv4 forms
+  if (hasBackslashBeforePath(rawUrl)) {
+    return {
+      enabled: false,
+      misconfiguredReason: 'backslash in CALDAV_URL authority rejected',
+      url: '',
+      username: '',
+      password: '',
+      calendarName,
+    };
+  }
   const preParseHost = extractRawHostBeforeUrlParse(rawUrl);
   if (preParseHost && isNonCanonicalNumericIpv4(preParseHost)) {
     return {
@@ -361,22 +385,45 @@ async function pinnedHttpsRequest(
     reqHeaders['content-length'] = String(bodyBuf.byteLength);
   }
 
+  const normalizedPinned = pinnedAddrs
+    .map((addr) => addr.trim().split('%')[0])
+    .filter((addr) => net.isIP(addr) === 4 || net.isIP(addr) === 6)
+    .map((addr) => ({ address: addr, family: net.isIP(addr) === 6 ? 6 : 4 }));
+
   let addrIdx = 0;
   const customLookup = (
-    _hostname: string,
-    lookupOpts: { all?: boolean },
-    cb: (err: NodeJS.ErrnoException | null, address: any, family?: number) => void
+    hostname: string,
+    lookupOpts: any,
+    cb: (err: NodeJS.ErrnoException | null, address?: any, family?: number) => void
   ) => {
-    if (lookupOpts?.all) {
-      cb(
-        null,
-        pinnedAddrs.map((addr) => ({ address: addr, family: addr.includes(':') ? 6 : 4 }))
-      );
+    const callback = typeof lookupOpts === 'function' ? lookupOpts : cb;
+    const rawFamily =
+      typeof lookupOpts === 'number'
+        ? lookupOpts
+        : typeof lookupOpts === 'object' && lookupOpts !== null
+          ? lookupOpts.family
+          : 0;
+    const requestedFamily =
+      rawFamily === 4 || rawFamily === 'IPv4' ? 4 : rawFamily === 6 || rawFamily === 'IPv6' ? 6 : 0;
+    const wantAll = typeof lookupOpts === 'object' && lookupOpts !== null && Boolean(lookupOpts.all);
+    const filtered = requestedFamily
+      ? normalizedPinned.filter((a) => a.family === requestedFamily)
+      : normalizedPinned;
+    if (filtered.length === 0) {
+      const err = Object.assign(
+        new Error(`No validated DNS addresses available for ${hostname} (family=${requestedFamily || 'any'})`),
+        { code: 'ENOTFOUND' }
+      ) as NodeJS.ErrnoException;
+      callback(err);
       return;
     }
-    const chosen = pinnedAddrs[addrIdx % pinnedAddrs.length];
+    if (wantAll) {
+      callback(null, filtered);
+      return;
+    }
+    const chosen = filtered[addrIdx % filtered.length];
     addrIdx++;
-    cb(null, chosen, chosen.includes(':') ? 6 : 4);
+    callback(null, chosen.address, chosen.family);
   };
 
   return new Promise<Response>((resolve, reject) => {
@@ -456,6 +503,13 @@ async function pinnedHttpsRequest(
 }
 
 export function createSafeCaldavFetch(options: SafeCaldavFetchOptions): typeof fetch {
+  if (hasBackslashBeforePath(options.baseUrl)) {
+    throw new Error('Blocked backslash in CalDAV baseUrl authority');
+  }
+  const basePreParseHost = extractRawHostBeforeUrlParse(options.baseUrl);
+  if (basePreParseHost && isNonCanonicalNumericIpv4(basePreParseHost)) {
+    throw new Error('Blocked non-canonical IPv4 CalDAV baseUrl');
+  }
   const baseParsed = new URL(options.baseUrl);
   if (baseParsed.protocol !== 'https:' && baseParsed.protocol !== 'http:') {
     throw new Error(`Unsupported CalDAV protocol: ${baseParsed.protocol}`);
@@ -471,6 +525,9 @@ export function createSafeCaldavFetch(options: SafeCaldavFetchOptions): typeof f
   const assertTargetAllowed = async (
     rawTarget: string
   ): Promise<{ url: URL; pinnedAddrs: string[] | null }> => {
+    if (hasBackslashBeforePath(rawTarget)) {
+      throw new Error('Blocked backslash in CalDAV target URL authority');
+    }
     const preParseHost = extractRawHostBeforeUrlParse(rawTarget);
     if (preParseHost && isNonCanonicalNumericIpv4(preParseHost)) {
       throw new Error('Blocked non-canonical IPv4 CalDAV target URL');
@@ -558,6 +615,11 @@ export function createSafeCaldavFetch(options: SafeCaldavFetchOptions): typeof f
         }
         if (redirectCount >= MAX_CALDAV_REDIRECTS) {
           throw new Error('Too many CalDAV redirects');
+        }
+        const locTrimmed = location.trim();
+        const locToCheck = /^[/\\]{2}/.test(locTrimmed) ? `https:${locTrimmed}` : locTrimmed;
+        if (/[\x00-\x1F\x7F]/.test(location) || hasBackslashBeforePath(locToCheck)) {
+          throw new Error('Blocked unsafe CalDAV redirect Location header');
         }
         const resolved = new URL(location, current.url).toString();
         current = await assertTargetAllowed(resolved);
@@ -935,7 +997,22 @@ function formatCaldavEventLine(
 
   let timeStr: string;
   if (ev.allDay) {
-    timeStr = `${ev.startYmd} (all-day)`;
+    if (ev.endYmdExclusive && isValidYmd(ev.startYmd) && isValidYmd(ev.endYmdExclusive)) {
+      const [sy, sm, sd] = ev.startYmd.split('-').map(Number);
+      const [ey, em, ed] = ev.endYmdExclusive.split('-').map(Number);
+      const diffDays = Math.round(
+        (Date.UTC(ey, em - 1, ed) - Date.UTC(sy, sm - 1, sd)) / DAY_MS
+      );
+      if (diffDays > 1) {
+        const incl = new Date(Date.UTC(ey, em - 1, ed) - DAY_MS);
+        const inclYmd = `${incl.getUTCFullYear()}-${String(incl.getUTCMonth() + 1).padStart(2, '0')}-${String(incl.getUTCDate()).padStart(2, '0')}`;
+        timeStr = `${ev.startYmd}–${inclYmd} (all-day)`;
+      } else {
+        timeStr = `${ev.startYmd} (all-day)`;
+      }
+    } else {
+      timeStr = `${ev.startYmd} (all-day)`;
+    }
   } else {
     const startDt = new Date(ev.startMs);
     const startYmd = fmtYmd.format(startDt);

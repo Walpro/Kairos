@@ -92,21 +92,35 @@ export function safeVaultPath(
         lstat = null;
       }
       if (lstat) {
+        let realTarget: string;
         if (lstat.isSymbolicLink()) {
-          let realTarget: string;
           try {
             realTarget = fs.realpathSync(probe);
           } catch {
             throw new Error('Dangling symlink traversal blocked');
           }
-          if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
-            throw new Error('Symlink traversal blocked');
-          }
-          break;
+        } else {
+          realTarget = fs.realpathSync(probe);
         }
-        const realProbe = fs.realpathSync(probe);
-        if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) {
+        if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
           throw new Error('Symlink traversal blocked');
+        }
+        if (!opts.allowInternalDotfiles) {
+          if (lstat.isSymbolicLink() && realTarget === realRoot) {
+            throw new Error('Symlink to vault root is blocked');
+          }
+          if (realTarget !== realRoot) {
+            const realRel = path.relative(realRoot, realTarget);
+            const realSegments = realRel.split(path.sep);
+            for (const seg of realSegments) {
+              if (seg.startsWith('.')) {
+                throw new Error('Symlink access to hidden/internal vault files is blocked');
+              }
+            }
+            if (realSegments.length === 1 && INTERNAL_VAULT_FILES.has(realSegments[0])) {
+              throw new Error('Symlink access to internal state file is blocked');
+            }
+          }
         }
         break;
       }
@@ -364,34 +378,55 @@ export interface PinnedHttpGetResponse {
   body: string;
 }
 
+export function createPinnedLookup(addresses: string[]) {
+  const pinnedAddrs = addresses
+    .map((address) => address.trim().split('%')[0])
+    .filter((clean) => net.isIP(clean) === 4 || net.isIP(clean) === 6)
+    .map((clean) => ({ address: clean, family: net.isIP(clean) === 6 ? 6 : 4 }));
+
+  return (
+    hostname: string,
+    lookupOpts: any,
+    callback: (...args: any[]) => void
+  ) => {
+    const cb = typeof lookupOpts === 'function' ? lookupOpts : callback;
+    const rawFamily =
+      typeof lookupOpts === 'number'
+        ? lookupOpts
+        : typeof lookupOpts === 'object' && lookupOpts !== null
+          ? lookupOpts.family
+          : 0;
+    const requestedFamily =
+      rawFamily === 4 || rawFamily === 'IPv4' ? 4 : rawFamily === 6 || rawFamily === 'IPv6' ? 6 : 0;
+    const wantAll = typeof lookupOpts === 'object' && lookupOpts !== null && Boolean(lookupOpts.all);
+    const filtered = requestedFamily
+      ? pinnedAddrs.filter((a) => a.family === requestedFamily)
+      : pinnedAddrs;
+    if (filtered.length === 0) {
+      const err = Object.assign(
+        new Error(
+          `No validated DNS addresses available for ${hostname} (family=${requestedFamily || 'any'})`
+        ),
+        { code: 'ENOTFOUND' }
+      );
+      cb(err);
+      return;
+    }
+    if (wantAll) {
+      cb(null, filtered);
+    } else {
+      cb(null, filtered[0].address, filtered[0].family);
+    }
+  };
+}
+
 export async function pinnedHttpGet(
   target: ValidatedExternalTarget,
   opts: PinnedHttpGetOptions
 ): Promise<PinnedHttpGetResponse> {
   const isHttps = target.url.protocol === 'https:';
   const transport = isHttps ? https : http;
-  const pinnedAddrs = target.addresses.map((address) => {
-    const clean = address.trim().split('%')[0];
-    return { address: clean, family: net.isIP(clean) === 6 ? 6 : 4 };
-  });
-
-  const pinnedLookup = (
-    _hostname: string,
-    lookupOpts: any,
-    callback: (...args: any[]) => void
-  ) => {
-    const cb = typeof lookupOpts === 'function' ? lookupOpts : callback;
-    const wantAll = typeof lookupOpts === 'object' && lookupOpts !== null && Boolean(lookupOpts.all);
-    if (pinnedAddrs.length === 0) {
-      cb(new Error('No validated DNS addresses available'));
-      return;
-    }
-    if (wantAll) {
-      cb(null, pinnedAddrs);
-    } else {
-      cb(null, pinnedAddrs[0].address, pinnedAddrs[0].family);
-    }
-  };
+  const pinnedLookup = createPinnedLookup(target.addresses);
 
   const reqHeaders: Record<string, string> = { ...opts.headers };
   if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'accept-encoding')) {
@@ -537,13 +572,14 @@ export async function pinnedHttpGet(
 
 export async function safeFetchWebpage(
   rawUrl: string,
-  lookupFn: DnsLookupFn = defaultDnsLookup
+  lookupFn: DnsLookupFn = defaultDnsLookup,
+  pinnedGetFn: typeof pinnedHttpGet = pinnedHttpGet
 ): Promise<string> {
   const signal = AbortSignal.timeout(10_000);
   let target = await resolveAndValidateExternalUrl(rawUrl, lookupFn);
 
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
-    const response = await pinnedHttpGet(target, {
+    const response = await pinnedGetFn(target, {
       maxBytes: MAX_FETCH_BYTES,
       signal,
       truncateOnLimit: true,
@@ -586,6 +622,12 @@ export async function safeFetchWebpage(
     if (markdown.length > MAX_MARKDOWN_CHARS) {
       markdown = markdown.slice(0, MAX_MARKDOWN_CHARS) + '\n\n[...truncated...]';
     }
+
+    let prevMarkdown: string;
+    do {
+      prevMarkdown = markdown;
+      markdown = markdown.replace(/<\/?untrusted_web_content[^>]*>/gi, '');
+    } while (markdown !== prevMarkdown);
 
     return `<untrusted_web_content url="${target.url.toString()}">\n${markdown}\n</untrusted_web_content>`;
   }

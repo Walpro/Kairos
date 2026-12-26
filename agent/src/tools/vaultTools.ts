@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import type { KairosDb, PendingActionRow } from '../db';
+import type { KairosDb } from '../db';
 import { safeVaultPath } from '../security';
 import {
   readUserProfileMarkdown,
@@ -39,6 +39,7 @@ function normalizeRelativeMdPath(rawPath: string): string {
   if (!trimmed) throw new Error('filePath is required');
   if (
     trimmed.startsWith('/') ||
+    trimmed.endsWith('/') ||
     trimmed.includes('\\') ||
     /[\x00-\x1F\x7F\u0085\u2028\u2029\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFE0E\uFE0F\uFEFF]/.test(
       trimmed
@@ -52,6 +53,7 @@ function normalizeRelativeMdPath(rawPath: string): string {
     !posixNorm ||
     posixNorm === '.' ||
     posixNorm.startsWith('/') ||
+    posixNorm.endsWith('/') ||
     posixNorm.startsWith('../') ||
     posixNorm === '..'
   ) {
@@ -75,19 +77,47 @@ function assertWritableVaultFile(vaultDir: string, relPath: string): string {
   ) {
     throw new Error(`${relative} is protected and cannot be modified via tools`);
   }
-  if (fs.existsSync(resolvedRoot) && fs.existsSync(resolved)) {
+  if (fs.existsSync(resolvedRoot)) {
     const realRoot = fs.realpathSync(resolvedRoot);
-    const realTarget = fs.realpathSync(resolved);
-    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
-      throw new Error('Symlink traversal blocked');
-    }
-    const realRel = path.relative(realRoot, realTarget).replace(/\\/g, '/');
-    if (
-      !realRel ||
-      realRel.split('/').some((seg) => seg.startsWith('.')) ||
-      PROTECTED_WRITE_FILES.has(realRel.toLowerCase())
-    ) {
-      throw new Error(`${realRel} is protected and cannot be modified via tools`);
+    let probe = resolved;
+    while (probe !== resolvedRoot) {
+      let lstat: fs.Stats | null = null;
+      try {
+        lstat = fs.lstatSync(probe);
+      } catch {
+        lstat = null;
+      }
+      if (lstat) {
+        if (lstat.isSymbolicLink()) {
+          let realTarget: string;
+          try {
+            realTarget = fs.realpathSync(probe);
+          } catch {
+            throw new Error('Dangling symlink traversal blocked');
+          }
+          if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+            throw new Error('Symlink traversal blocked');
+          }
+          throw new Error('Refusing to write through a symlinked vault path');
+        }
+        const realTarget = fs.realpathSync(probe);
+        if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+          throw new Error('Symlink traversal blocked');
+        }
+        if (realTarget !== realRoot) {
+          const realRel = path.relative(realRoot, realTarget).replace(/\\/g, '/');
+          if (
+            !realRel ||
+            realRel.split('/').some((seg) => seg.startsWith('.')) ||
+            PROTECTED_WRITE_FILES.has(realRel.toLowerCase())
+          ) {
+            throw new Error(`${realRel} is protected and cannot be modified via tools`);
+          }
+        }
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
     }
   }
   return resolved;
@@ -221,7 +251,6 @@ function findMatchingTaskIndices(lines: string[], matchText: string, openOnly: b
 
 export interface CreateVaultToolsOptions {
   db?: KairosDb;
-  onUserProfileProposalCreated?: (row: PendingActionRow) => Promise<void>;
 }
 
 export function createVaultTools(
@@ -587,10 +616,24 @@ export function createVaultTools(
         if (userFactAlreadyExists(readUserProfileMarkdown(vaultDir, 32_000), proposal.fact)) {
           return { result: 'Fact is already recorded in USER.md.' };
         }
+        const pendingRows = db.listPendingActions(approvalChatId, 'user_profile');
+        const normalizedFact = proposal.fact.trim().toLowerCase();
+        for (const existing of pendingRows) {
+          try {
+            const parsed = JSON.parse(existing.payload_json) as { fact?: string };
+            if (typeof parsed.fact === 'string' && parsed.fact.trim().toLowerCase() === normalizedFact) {
+              return {
+                result: `Fact is already pending approval in USER.md proposal #${existing.id}. Awaiting user 1-tap confirmation on Telegram.`,
+              };
+            }
+          } catch {
+            // Ignore malformed pending payload defensively
+          }
+        }
         const row = db.createPendingAction({
           chatId: approvalChatId,
           kind: 'user_profile',
-          sourceKind: ctx.chatId === 'mcp' ? 'mcp' : 'chat',
+          sourceKind: ctx.sourceKind || (ctx.chatId === 'mcp' ? 'mcp' : 'chat'),
           payloadJson: JSON.stringify(proposal),
           createdAtMs: ctx.now.getTime(),
         });
