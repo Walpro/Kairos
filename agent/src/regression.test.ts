@@ -6,7 +6,7 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import type { Content } from '@google/genai';
-import { createKairosBot, scrubBotToken, type TelegramApiCall } from './bot';
+import { createKairosBot, markdownToTelegramHtml, scrubBotToken, type TelegramApiCall } from './bot';
 import { formatBackupStatusLine, readBackupStatus, runMorningBriefing } from './briefing';
 import { parseAllowedUserIds, loadConfig } from './config';
 import { KairosDb } from './db';
@@ -6735,5 +6735,84 @@ test('H3 Hardening: briefing symlink guards, nested tag-breakout strip, briefing
   } finally {
     db.close();
     fs.rmSync(outerDir, { recursive: true, force: true });
+  }
+});
+
+test('Telegram formatting: markdownToTelegramHtml converts Markdown safely and falls back cleanly on parse error', async () => {
+  const rendered = markdownToTelegramHtml(
+    [
+      '## Morning Update',
+      'Hello **world** and *friend* and _buddy_ and ~~old~~.',
+      '* First item with `action_ledger` and `a < b`',
+      'snake_case_name stays intact; raw <script>alert(1)</script> escaped.',
+      'See [Kairos](https://example.com/docs?a=1&b=2) and ignore [bad](javascript:alert(1)).',
+      '```ts',
+      'const x = **notBold** && a < b;',
+      '```',
+    ].join('\n')
+  );
+  assert.match(rendered, /<b>Morning Update<\/b>/);
+  assert.match(rendered, /<b>world<\/b>/);
+  assert.match(rendered, /<i>friend<\/i>/);
+  assert.match(rendered, /<i>buddy<\/i>/);
+  assert.match(rendered, /<s>old<\/s>/);
+  assert.match(rendered, /• First item with <code>action_ledger<\/code> and <code>a &lt; b<\/code>/);
+  assert.match(rendered, /snake_case_name stays intact/);
+  assert.match(rendered, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(rendered, /<a href="https:\/\/example\.com\/docs\?a=1&amp;b=2">Kairos<\/a>/);
+  assert.doesNotMatch(rendered, /href="javascript:/i);
+  assert.match(rendered, /<pre><code>const x = \*\*notBold\*\* &amp;&amp; a &lt; b;<\/code><\/pre>/);
+
+  // End-to-end bot reply sends parse_mode: 'HTML' and falls back to plain text on entity parse error
+  const db = new KairosDb(':memory:');
+  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-tg-fmt-'));
+  const ownerId = 717171;
+  const calls: TelegramApiCall[] = [];
+  let failHtmlOnce = true;
+  try {
+    const { bot } = createKairosBot({
+      allowedTelegramUserIds: new Set([ownerId]),
+      vaultDir: tmpVault,
+      timezone: 'Europe/Berlin',
+      db,
+      llm: new ScriptedFakeLlmClient(() => ({
+        text: '**Bold reply** with `code_block`',
+        functionCalls: [],
+        rawModelContent: { role: 'model', parts: [{ text: '**Bold reply**' }] },
+        modelUsed: 'fake-fmt',
+      })),
+      tools: createTestRegistry(tmpVault, db),
+      calendarProvider: new DisabledCalendarProvider(),
+      modelChainLabel: 'fake',
+      callApiOverride: async (method, payload) => {
+        calls.push({ method, payload });
+        if (method === 'sendMessage' && payload.parse_mode === 'HTML' && failHtmlOnce) {
+          failHtmlOnce = false;
+          const err: any = new Error("Bad Request: can't parse entities");
+          err.description = "Bad Request: can't parse entities";
+          throw err;
+        }
+        return { message_id: calls.length };
+      },
+    });
+    await bot.handleUpdate({
+      update_id: 1,
+      message: {
+        message_id: 1,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: ownerId, type: 'private' as const },
+        from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+        text: 'hi',
+      },
+    } as any);
+    const sendCalls = calls.filter((c) => c.method === 'sendMessage');
+    assert.equal(sendCalls.length, 2);
+    assert.equal(sendCalls[0].payload.parse_mode, 'HTML');
+    assert.equal(sendCalls[0].payload.text, '<b>Bold reply</b> with <code>code_block</code>');
+    assert.equal(sendCalls[1].payload.parse_mode, undefined);
+    assert.equal(sendCalls[1].payload.text, '**Bold reply** with `code_block`');
+  } finally {
+    db.close();
+    fs.rmSync(tmpVault, { recursive: true, force: true });
   }
 });

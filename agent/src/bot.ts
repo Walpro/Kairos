@@ -83,12 +83,106 @@ export function splitTelegramMessage(text: string, maxLen: number = 4000): strin
   return chunks;
 }
 
+function escapeTelegramHtml(raw: string): string {
+  return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function escapeTelegramHtmlAttr(raw: string): string {
+  return escapeTelegramHtml(raw).replace(/"/g, '&quot;');
+}
+
+/**
+ * Converts common LLM Markdown (**bold**, *italic*, _italic_, `code`, ```blocks```,
+ * # headings, ~~strike~~, * bullets, [links](https://...)) into Telegram-safe HTML.
+ * Escapes raw HTML first so untrusted content can never inject tags.
+ */
+export function markdownToTelegramHtml(raw: string): string {
+  if (!raw) return '';
+  const placeholders: string[] = [];
+  const stash = (html: string): string => {
+    const token = `\x00KAIROSTG_${placeholders.length}\x00`;
+    placeholders.push(html);
+    return token;
+  };
+
+  let out = raw.replace(/\x00/g, '');
+
+  // 1. Protect fenced code blocks ```lang?\n...\n```
+  out = out.replace(/```[^\n`]*\n([\s\S]*?)```/g, (_m, code: string) =>
+    stash(`<pre><code>${escapeTelegramHtml(code.replace(/\n$/, ''))}</code></pre>`)
+  );
+
+  // 2. Protect inline code `...`
+  out = out.replace(/`([^`\n]+)`/g, (_m, code: string) =>
+    stash(`<code>${escapeTelegramHtml(code)}</code>`)
+  );
+
+  // 3. Escape raw HTML in remaining text
+  out = escapeTelegramHtml(out);
+
+  // 4. Safe http/https links [label](url)
+  out = out.replace(
+    /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_m, label: string, url: string) => {
+      const rawUrl = url.replace(/&amp;/g, '&');
+      return stash(`<a href="${escapeTelegramHtmlAttr(rawUrl)}">${label}</a>`);
+    }
+  );
+
+  // 5. Markdown headings (# .. ######) -> bold line
+  out = out.replace(/^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*$/gm, '<b>$1</b>');
+
+  // 6. Bullet lists starting with `* ` -> clean Unicode bullet `• `
+  out = out.replace(/^([ \t]*)\*[ \t]+/gm, '$1• ');
+
+  // 7. Bold + italic (***text***)
+  out = out.replace(/\*\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*\*/g, '<b><i>$1</i></b>');
+
+  // 8. Bold (**text** and __text__)
+  out = out.replace(/\*\*([^\s*](?:[\s\S]*?[^\s*])?)\*\*/g, '<b>$1</b>');
+  out = out.replace(/(?<![\w])__([^\s_](?:[\s\S]*?[^\s_])?)__(?![\w])/g, '<b>$1</b>');
+
+  // 9. Strikethrough (~~text~~)
+  out = out.replace(/~~([^\s~](?:[^~\n]*?[^\s~])?)~~/g, '<s>$1</s>');
+
+  // 10. Italic (*text* and word-boundary _text_, preserving snake_case_identifiers)
+  out = out.replace(/(?<!\*)\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?!\*)/g, '<i>$1</i>');
+  out = out.replace(/(?<![\w])_([^\s_](?:[^_\n]*?[^\s_])?)_(?![\w])/g, '<i>$1</i>');
+
+  // 11. Restore stashed code blocks, inline code, and links
+  out = out.replace(/\x00KAIROSTG_(\d+)\x00/g, (_m, idx: string) => placeholders[Number(idx)] ?? '');
+
+  return out;
+}
+
+async function sendChunkWithHtmlFallback(
+  sendFn: (text: string, opts?: any) => Promise<any>,
+  plainChunk: string,
+  extra?: any
+): Promise<any> {
+  const htmlChunk = markdownToTelegramHtml(plainChunk);
+  const htmlExtra = { ...(extra || {}), parse_mode: 'HTML' };
+  try {
+    return await sendFn(htmlChunk, htmlExtra);
+  } catch (err: any) {
+    const desc = String(err?.description || err?.message || '');
+    if (/can't parse entities|parse entities|entity/i.test(desc)) {
+      return await sendFn(plainChunk, extra);
+    }
+    throw err;
+  }
+}
+
 async function sendLongReply(ctx: any, text: string, extra?: any): Promise<any> {
-  const chunks = splitTelegramMessage(text);
+  const chunks = splitTelegramMessage(text, 3500);
   let lastMsg: any;
   for (let i = 0; i < chunks.length; i++) {
     const isLast = i === chunks.length - 1;
-    lastMsg = await ctx.reply(chunks[i], isLast ? extra : undefined);
+    lastMsg = await sendChunkWithHtmlFallback(
+      (chunkText, opts) => ctx.reply(chunkText, opts),
+      chunks[i],
+      isLast ? extra : undefined
+    );
   }
   return lastMsg;
 }
@@ -239,11 +333,15 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
       Markup.button.callback('👎 Needs work', `briefing_fb:down:${result.runId}`),
     ]);
 
-    const chunks = splitTelegramMessage(result.text);
+    const chunks = splitTelegramMessage(result.text, 3500);
     let lastMsg: any;
     for (let i = 0; i < chunks.length; i++) {
       const isLast = i === chunks.length - 1;
-      lastMsg = await bot.telegram.sendMessage(targetChatId, chunks[i], isLast ? keyboard : undefined);
+      lastMsg = await sendChunkWithHtmlFallback(
+        (chunkText, opts) => bot.telegram.sendMessage(targetChatId, chunkText, opts),
+        chunks[i],
+        isLast ? keyboard : undefined
+      );
     }
     if (lastMsg?.message_id) {
       deps.db.setBriefingTelegramMessageId(result.runId, lastMsg.message_id);
