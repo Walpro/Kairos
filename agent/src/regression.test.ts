@@ -64,14 +64,23 @@ import {
   verifyMcpBearerAuth,
 } from './mcp';
 import {
+  CaldavCalendarProvider,
   DisabledCalendarProvider,
   IcsCalendarProvider,
   MAX_ICS_FETCH_BYTES,
+  buildVeventIcsString,
+  createSafeCaldavFetch,
   expandIcsCalendarEvents,
+  isAllowedPlaintextCaldavHost,
+  isSameCaldavSite,
+  parseCaldavConfig,
   parseCalendarBackend,
   parseIcsCalendar,
   parseIcsUrls,
   safeFetchIcsFeed,
+  sanitizeCaldavUid,
+  sanitizeRruleForIcs,
+  scrubCaldavSecrets,
   type CalendarProvider,
 } from './providers/calendar';
 import { buildSystemInstruction, runAgentTurn, stripSpoofedReceipts } from './runtime';
@@ -4684,4 +4693,769 @@ test('S6 Audit Regressions: octal IPv4, spoofed/multi From, missing envelope Fro
     db.close();
     cleanup();
   }
+});
+
+test('S7 Unit: parseCaldavConfig, auto-detect, buildVeventIcsString UTF-8 folding, and stale-cache fallback', async () => {
+  // 1. Config states & auto-detection
+  assert.equal(parseCaldavConfig({}).enabled, false);
+  assert.equal(parseCaldavConfig({}).misconfiguredReason, undefined);
+  assert.match(
+    parseCaldavConfig({ CALDAV_URL: 'https://dav.example.com', CALDAV_USERNAME: 'alice' })
+      .misconfiguredReason || '',
+    /incomplete/i
+  );
+  assert.match(
+    parseCaldavConfig({
+      CALDAV_URL: 'https://alice:secret@dav.example.com/dav',
+      CALDAV_USERNAME: 'alice',
+      CALDAV_PASSWORD: 'pw',
+    }).misconfiguredReason || '',
+    /embedded credentials/i
+  );
+  assert.equal(
+    parseCalendarBackend(undefined, {
+      CALDAV_URL: 'https://caldav.fastmail.com/dav',
+      CALDAV_USERNAME: 'alice',
+      CALDAV_PASSWORD: 'pw',
+    }),
+    'caldav'
+  );
+
+  // Plaintext HTTP allowed strictly on loopback/RFC1918/Tailscale/host.docker.internal; blocked on octal & public hosts
+  for (const okHost of ['127.0.0.1', 'localhost', 'host.docker.internal', '192.168.1.20', '100.67.24.6']) {
+    assert.equal(isAllowedPlaintextCaldavHost(okHost), true);
+    assert.equal(
+      parseCaldavConfig({
+        CALDAV_URL: `http://${okHost}:5232/alice/cal/`,
+        CALDAV_USERNAME: 'alice',
+        CALDAV_PASSWORD: 'pw',
+      }).enabled,
+      true
+    );
+  }
+  assert.equal(
+    parseCaldavConfig({
+      CALDAV_URL: 'http://010.0.0.1:5232/alice/cal/',
+      CALDAV_USERNAME: 'alice',
+      CALDAV_PASSWORD: 'pw',
+    }).enabled,
+    false
+  );
+  assert.equal(
+    parseCaldavConfig({
+      CALDAV_URL: 'http://caldav.fastmail.com/dav',
+      CALDAV_USERNAME: 'alice',
+      CALDAV_PASSWORD: 'pw',
+    }).enabled,
+    false
+  );
+
+  // 2. buildVeventIcsString: timed, all-day, RRULE, TRANSP:TRANSPARENT, and UTF-8 75-byte folding round-trip
+  const utf8Summary = 'Jährliches Familienfest & Geburtstagsüberraschung in München — Kaffee und Kuchen ☕🎂';
+  const recurringIcs = buildVeventIcsString({
+    uid: 'evt-utf8-1',
+    summary: utf8Summary,
+    description: 'Line 1\nLine 2; with, commas',
+    allDayDate: '2026-12-27',
+    recurrenceRule: 'FREQ=YEARLY',
+    transparency: 'transparent',
+    sequence: 0,
+    nowMs: Date.parse('2026-12-26T08:00:00Z'),
+  });
+  for (const line of recurringIcs.split('\r\n')) {
+    assert.ok(Buffer.byteLength(line, 'utf8') <= 75, `Line exceeded 75 bytes: ${line}`);
+  }
+  const reparsed = parseIcsCalendar(recurringIcs, 'Europe/Berlin');
+  assert.equal(reparsed.events.length, 1);
+  assert.equal(reparsed.events[0].summary, utf8Summary);
+  assert.equal(reparsed.events[0].transparent, true);
+  assert.equal(reparsed.events[0].start.kind, 'date');
+  assert.equal(reparsed.events[0].rrule?.freq, 'YEARLY');
+
+  // 3. Stale-cache fallback on timeout after TTL
+  let nowMs = Date.parse('2026-12-26T08:00:00Z');
+  let failNetwork = false;
+  const sampleEventIcs = buildVeventIcsString({
+    uid: 'cache-1',
+    summary: 'Cached Standup',
+    startMs: Date.parse('2026-12-26T10:00:00Z'),
+    endMs: Date.parse('2026-12-26T10:30:00Z'),
+    nowMs,
+  });
+  const provider = new CaldavCalendarProvider({
+    config: {
+      enabled: true,
+      url: 'http://127.0.0.1:5232/alice/work/',
+      username: 'alice',
+      password: 'pw',
+    },
+    timezone: 'Europe/Berlin',
+    cacheTtlMs: 60_000,
+    nowFn: () => new Date(nowMs),
+    fetchFn: async (_input, init) => {
+      if (failNetwork) {
+        throw new Error('Connection timed out');
+      }
+      const method = (init?.method || 'GET').toUpperCase();
+      if (method === 'REPORT') {
+        const xml = `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/alice/work/cache-1.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"etag-1"</d:getetag>
+        <c:calendar-data>${sampleEventIcs.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</c:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`;
+        return new Response(xml, { status: 207, headers: { 'content-type': 'application/xml' } });
+      }
+      // Make login/propfind fail with non-auth so provider falls back directly to collection URL
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+
+  const fresh = await provider.listEvents({
+    timeMinIso: '2026-12-26T00:00:00Z',
+    timeMaxIso: '2026-12-27T00:00:00Z',
+  });
+  assert.match(fresh, /ID: cache-1/);
+  assert.match(fresh, /Cached Standup/);
+
+  nowMs += 120_000;
+  failNetwork = true;
+  const stale = await provider.listEvents({
+    timeMinIso: '2026-12-26T00:00:00Z',
+    timeMaxIso: '2026-12-27T00:00:00Z',
+  });
+  assert.match(stale, /⚠️ Stale calendar cache/);
+  assert.match(stale, /Cached Standup/);
+
+  const status = await provider.getStatus();
+  assert.match(provider.formatStatusLine(status), /⚠️ degraded — stale cache/);
+});
+
+test('S7 Security: CRLF/property injection, redirect/SSRF/size guards, secret scrubbing, and failed writes emit 0 receipts', async () => {
+  // 1. CRLF / iCalendar injection blocked
+  const injected = buildVeventIcsString({
+    uid: 'safe-uid-1',
+    summary: 'Demo\r\nBEGIN:VALARM\r\nACTION:DISPLAY',
+    description: 'Notes\r\nATTENDEE:mailto:evil@attacker.example',
+    startMs: Date.parse('2026-12-27T10:00:00Z'),
+    endMs: Date.parse('2026-12-27T11:00:00Z'),
+  });
+  assert.doesNotMatch(injected, /\r\nBEGIN:VALARM/);
+  assert.doesNotMatch(injected, /\r\nATTENDEE:/);
+  assert.throws(() => sanitizeCaldavUid('../../etc/passwd'));
+  assert.throws(() => sanitizeCaldavUid('bad\r\nid'));
+  assert.throws(() => sanitizeRruleForIcs('FREQ=WEEKLY\r\nSUMMARY:Hacked'));
+  assert.throws(() => sanitizeRruleForIcs('FREQ=SECONDLY'));
+  assert.throws(() =>
+    buildVeventIcsString({
+      uid: 'att-bad',
+      summary: 'Test',
+      startMs: Date.parse('2026-12-27T10:00:00Z'),
+      endMs: Date.parse('2026-12-27T11:00:00Z'),
+      attendees: ['victim@example.com\r\nTRIGGER:-PT0M'],
+    })
+  );
+
+  // 2. Public site-matching rules (including .co.uk multi-part suffix protection)
+  assert.equal(isSameCaldavSite('p42-caldav.icloud.com', 'caldav.icloud.com'), true);
+  assert.equal(isSameCaldavSite('evil.example.com', 'caldav.fastmail.com'), false);
+  assert.equal(isSameCaldavSite('b.co.uk', 'a.co.uk'), false);
+  assert.equal(isSameCaldavSite('sub.myorg.co.uk', 'cal.myorg.co.uk'), true);
+
+  // 3. createSafeCaldavFetch blocks downgrade, cross-domain, .co.uk sibling, public->metadata, LAN cross-port, and >cap responses
+  const publicDns = async (host: string) =>
+    host.includes('169.254') ? ['169.254.169.254'] : ['93.184.216.34'];
+
+  const pubFetch = createSafeCaldavFetch({
+    baseUrl: 'https://caldav.fastmail.com/dav/',
+    lookupFn: publicDns,
+    maxBytes: 1024,
+    fetchFn: async (input) => {
+      const url = String(input);
+      if (url.includes('/downgrade')) {
+        return new Response(null, { status: 302, headers: { location: 'http://caldav.fastmail.com/dav/' } });
+      }
+      if (url.includes('/cross')) {
+        return new Response(null, { status: 302, headers: { location: 'https://evil.example.com/steal' } });
+      }
+      if (url.includes('/meta')) {
+        return new Response(null, { status: 302, headers: { location: 'https://169.254.169.254/latest/meta-data/' } });
+      }
+      if (url.includes('/huge')) {
+        return new Response('A'.repeat(2048), { status: 200 });
+      }
+      return new Response('ok', { status: 200 });
+    },
+  });
+  await assert.rejects(() => pubFetch('https://caldav.fastmail.com/downgrade'), /downgrade/i);
+  await assert.rejects(() => pubFetch('https://caldav.fastmail.com/cross'), /cross-domain/i);
+  await assert.rejects(() => pubFetch('https://caldav.fastmail.com/meta'));
+  await assert.rejects(() => pubFetch('https://caldav.fastmail.com/huge'), /maximum size/i);
+
+  const ukFetch = createSafeCaldavFetch({
+    baseUrl: 'https://a.co.uk/dav/',
+    lookupFn: publicDns,
+    fetchFn: async () => new Response(null, { status: 302, headers: { location: 'https://b.co.uk/dav/' } }),
+  });
+  await assert.rejects(() => ukFetch('https://a.co.uk/dav/'), /cross-domain/i);
+
+  const lanFetch = createSafeCaldavFetch({
+    baseUrl: 'http://192.168.1.10:5232/alice/',
+    fetchFn: async (input) => {
+      const url = String(input);
+      if (url.includes('/port')) {
+        return new Response(null, { status: 302, headers: { location: 'http://192.168.1.10:8080/admin' } });
+      }
+      return new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/' } });
+    },
+  });
+  await assert.rejects(() => lanFetch('http://192.168.1.10:5232/port'), /cross-origin/i);
+  await assert.rejects(() => lanFetch('http://192.168.1.10:5232/meta'), /cross-origin/i);
+
+  // 4. Secret scrubbing & failed HTTP 500 mutation emits 0 receipts / 0 action_ledger rows
+  const secretPw = 'CaldavUltraSecret!42';
+  const basicTok = Buffer.from(`alice:${secretPw}`, 'utf8').toString('base64');
+  const scrubbed = scrubCaldavSecrets(`Authorization: Basic ${basicTok} pw=${secretPw}`, {
+    username: 'alice',
+    password: secretPw,
+  });
+  assert.doesNotMatch(scrubbed, new RegExp(secretPw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(scrubbed, new RegExp(basicTok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  const failProvider = new CaldavCalendarProvider({
+    config: {
+      enabled: true,
+      url: 'http://127.0.0.1:5232/alice/cal/',
+      username: 'alice',
+      password: secretPw,
+    },
+    fetchFn: async (_input, init) => {
+      const m = (init?.method || 'GET').toUpperCase();
+      if (m === 'PUT') return new Response(`Server error ${secretPw}`, { status: 500 });
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+  const tools = new ToolRegistry();
+  tools.registerAll(createCalendarTools(failProvider));
+  const execRes = await tools.execute(
+    'createCalendarEvent',
+    {
+      summary: 'Must Fail',
+      startTimeIso: '2026-12-27T10:00:00Z',
+      endTimeIso: '2026-12-27T11:00:00Z',
+    },
+    { chatId: '1', timezone: 'Europe/Berlin', now: new Date('2026-12-26T08:00:00Z') }
+  );
+  assert.match(execRes.result, /^Error:/);
+  assert.equal(execRes.receipt, undefined);
+});
+
+test('S7 Digital Twin: Real tsdav client <-> local HTTP CalDAV server full CRUD, partial update, /briefing, and /status', async () => {
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  const authorizedId = 7440886205;
+  const fixedNow = new Date('2026-12-26T08:00:00Z');
+  const objects = new Map<string, { data: string; etag: string }>();
+  let etagCounter = 1;
+  let lastPutIfMatch: string | undefined;
+  let lastPutBody = '';
+
+  const xmlEscape = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  const caldavServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const urlPath = (req.url || '/').split('?')[0];
+      const method = (req.method || 'GET').toUpperCase();
+
+      if (method === 'PROPFIND') {
+        if (urlPath === '/' || urlPath === '/dav/' || urlPath === '/dav') {
+          res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+          res.end(`<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>${urlPath}</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:current-user-principal><d:href>/principals/alice/</d:href></d:current-user-principal>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`);
+          return;
+        }
+        if (urlPath === '/principals/alice/' || urlPath === '/principals/alice') {
+          res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+          res.end(`<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/principals/alice/</d:href>
+    <d:propstat>
+      <d:prop>
+        <c:calendar-home-set><d:href>/calendars/alice/</d:href></c:calendar-home-set>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`);
+          return;
+        }
+        if (urlPath === '/calendars/alice/' || urlPath === '/calendars/alice') {
+          res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+          res.end(`<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/calendars/alice/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/></d:resourcetype>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/calendars/alice/personal/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        <d:displayname>Personal</d:displayname>
+        <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`);
+          return;
+        }
+        if (urlPath === '/calendars/alice/personal/') {
+          res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+          res.end(`<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/calendars/alice/personal/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:supported-report-set><d:supported-report><d:report><c:calendar-query/></d:report></d:supported-report></d:supported-report-set>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`);
+          return;
+        }
+      }
+
+      if (method === 'REPORT' && urlPath.startsWith('/calendars/alice/personal')) {
+        const itemsXml = Array.from(objects.entries())
+          .map(
+            ([href, obj]) => `  <d:response>
+    <d:href>${href}</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>${xmlEscape(obj.etag)}</d:getetag>
+        <c:calendar-data>${xmlEscape(obj.data)}</c:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>`
+          )
+          .join('\n');
+        res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+        res.end(`<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+${itemsXml}
+</d:multistatus>`);
+        return;
+      }
+
+      if (method === 'PUT' && urlPath.startsWith('/calendars/alice/personal/')) {
+        lastPutIfMatch = typeof req.headers['if-match'] === 'string' ? req.headers['if-match'] : undefined;
+        lastPutBody = body;
+        const existing = objects.get(urlPath);
+        if (lastPutIfMatch && existing && lastPutIfMatch !== existing.etag) {
+          res.writeHead(412);
+          res.end('Precondition Failed');
+          return;
+        }
+        const etag = `"etag-${etagCounter++}"`;
+        objects.set(urlPath, { data: body, etag });
+        res.writeHead(existing ? 204 : 201, { ETag: etag });
+        res.end();
+        return;
+      }
+
+      if (method === 'DELETE' && urlPath.startsWith('/calendars/alice/personal/')) {
+        const existed = objects.delete(urlPath);
+        res.writeHead(existed ? 204 : 404);
+        res.end();
+        return;
+      }
+
+      res.writeHead(404);
+      res.end('Not Found');
+    });
+  });
+
+  await new Promise<void>((resolve) => caldavServer.listen(0, '127.0.0.1', () => resolve()));
+  const port = (caldavServer.address() as any).port;
+
+  const calendarProvider = new CaldavCalendarProvider({
+    env: {
+      CALDAV_URL: `http://127.0.0.1:${port}/dav/`,
+      CALDAV_USERNAME: 'alice',
+      CALDAV_PASSWORD: 'test-caldav-password',
+    },
+    timezone: 'Europe/Berlin',
+    nowFn: () => fixedNow,
+  });
+
+  const tools = new ToolRegistry();
+  tools.registerAll([
+    ...createVaultTools(root, { db }),
+    ...createStateTools(db),
+    ...createCalendarTools(calendarProvider),
+  ]);
+
+  let createdUid = '';
+  let capturedListOutput = '';
+  let turnPhase = 0;
+
+  const llm = new ScriptedFakeLlmClient((params) => {
+    const contentText = JSON.stringify(params.contents);
+    const lastContent = params.contents.at(-1);
+    const lastUserText = JSON.stringify(lastContent?.parts || []);
+    if (params.systemInstruction.includes('Morning Briefing')) {
+      throw new Error('503 fallback briefing');
+    }
+    if (turnPhase === 1) {
+      turnPhase = 0;
+      if (lastUserText.includes('functionResponse')) {
+        const idMatch = /ID: (kairos-[0-9a-f-]+@kairos\.local)/.exec(lastUserText);
+        if (idMatch) createdUid = idMatch[1];
+        capturedListOutput = contentText;
+        return {
+          text: 'Done with calendar.',
+          functionCalls: [],
+          rawModelContent: { role: 'model', parts: [{ text: 'Done with calendar.' }] },
+          modelUsed: 'fake-caldav-llm',
+        };
+      }
+    }
+    if (/create/i.test(lastUserText)) {
+      turnPhase = 1;
+      return {
+        text: '',
+        functionCalls: [
+          {
+            name: 'createCalendarEvent',
+            args: {
+              summary: 'Dentist Visit',
+              description: 'Annual checkup',
+              startTimeIso: '2026-12-26T14:00:00Z',
+              endTimeIso: '2026-12-26T15:00:00Z',
+            },
+          },
+        ],
+        rawModelContent: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                name: 'createCalendarEvent',
+                args: {
+                  summary: 'Dentist Visit',
+                  description: 'Annual checkup',
+                  startTimeIso: '2026-12-26T14:00:00Z',
+                  endTimeIso: '2026-12-26T15:00:00Z',
+                },
+              },
+            },
+          ],
+        },
+        modelUsed: 'fake-caldav-llm',
+      };
+    }
+    if (/list/i.test(lastUserText)) {
+      turnPhase = 1;
+      return {
+        text: '',
+        functionCalls: [
+          {
+            name: 'listCalendarEvents',
+            args: {
+              timeMinIso: '2026-12-26T00:00:00Z',
+              timeMaxIso: '2026-12-28T00:00:00Z',
+            },
+          },
+        ],
+        rawModelContent: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                name: 'listCalendarEvents',
+                args: {
+                  timeMinIso: '2026-12-26T00:00:00Z',
+                  timeMaxIso: '2026-12-28T00:00:00Z',
+                },
+              },
+            },
+          ],
+        },
+        modelUsed: 'fake-caldav-llm',
+      };
+    }
+    if (/rename/i.test(lastUserText)) {
+      turnPhase = 1;
+      return {
+        text: '',
+        functionCalls: [
+          {
+            name: 'updateCalendarEvent',
+            args: {
+              eventId: createdUid,
+              summary: 'Dentist Cleaning',
+            },
+          },
+        ],
+        rawModelContent: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                name: 'updateCalendarEvent',
+                args: {
+                  eventId: createdUid,
+                  summary: 'Dentist Cleaning',
+                },
+              },
+            },
+          ],
+        },
+        modelUsed: 'fake-caldav-llm',
+      };
+    }
+    turnPhase = 1;
+    return {
+      text: '',
+      functionCalls: [{ name: 'deleteCalendarEvent', args: { eventId: createdUid } }],
+      rawModelContent: {
+        role: 'model',
+        parts: [{ functionCall: { name: 'deleteCalendarEvent', args: { eventId: createdUid } } }],
+      },
+      modelUsed: 'fake-caldav-llm',
+    };
+  });
+
+  const calls: TelegramApiCall[] = [];
+  const { bot } = createKairosBot({
+    allowedTelegramUserIds: new Set([authorizedId]),
+    vaultDir: root,
+    timezone: 'Europe/Berlin',
+    db,
+    llm,
+    tools,
+    calendarProvider,
+    modelChainLabel: 'fake-caldav-llm',
+    nowFn: () => fixedNow,
+    callApiOverride: async (method, payload) => {
+      calls.push({ method, payload });
+      if (method === 'getMe') {
+        return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_test_bot' };
+      }
+      return true;
+    },
+  });
+
+  const sendMsg = (id: number, text: string) =>
+    bot.handleUpdate({
+      update_id: id,
+      message: {
+        message_id: id,
+        date: Math.floor(fixedNow.getTime() / 1000),
+        chat: { id: authorizedId, type: 'private' as const },
+        from: { id: authorizedId, is_bot: false, first_name: 'Owner' },
+        text,
+        ...(text.startsWith('/')
+          ? { entities: [{ offset: 0, length: text.split(' ')[0].length, type: 'bot_command' as const }] }
+          : {}),
+      },
+    } as any);
+
+  try {
+    // 1. Create event
+    await sendMsg(1, 'Please create Dentist Visit');
+    assert.equal(objects.size, 1);
+    const createReply = String(calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text);
+    assert.match(createReply, /✅ Verified Actions:/);
+    assert.match(createReply, /Calendar created: "Dentist Visit"/);
+
+    // 2. List events -> wrapped in <untrusted_calendar_content backend="caldav"> with ID: kairos-...
+    await sendMsg(2, 'Please list my events');
+    assert.match(capturedListOutput, /<untrusted_calendar_content backend=\\"caldav\\">/);
+    assert.match(capturedListOutput, /Dentist Visit/);
+    assert.ok(createdUid.startsWith('kairos-'));
+
+    // 3. Partial update -> preserves start/end/description and increments SEQUENCE to 1 with If-Match
+    await sendMsg(3, 'Please rename it');
+    assert.ok(lastPutIfMatch, 'Update PUT must include If-Match ETag');
+    assert.match(lastPutBody, /SUMMARY:Dentist Cleaning/);
+    assert.match(lastPutBody, /DESCRIPTION:Annual checkup/);
+    assert.match(lastPutBody, /DTSTART:20261226T140000Z/);
+    assert.match(lastPutBody, /SEQUENCE:1/);
+
+    // 4. /briefing includes updated event; /status reports read-write connected
+    await sendMsg(4, '/briefing');
+    const briefingText = String(calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text);
+    assert.match(briefingText, /Dentist Cleaning/);
+
+    await sendMsg(5, '/status');
+    const statusText = String(calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text);
+    assert.match(statusText, /Calendar \(caldav\): ✅ connected \(1 calendar \(Personal\), read-write\)/);
+
+    // 5. Delete event -> removes object from CalDAV server
+    await sendMsg(6, 'Please remove it');
+    assert.equal(objects.size, 0);
+    assert.equal(await calendarProvider.listEvents({ timeMinIso: '2026-12-26T00:00:00Z', timeMaxIso: '2026-12-28T00:00:00Z' }), 'No upcoming events found.');
+  } finally {
+    await new Promise<void>((resolve) => caldavServer.close(() => resolve()));
+    db.close();
+    cleanup();
+  }
+});
+
+test('S7 Audit Regressions: pre-URL octal/hex IPv4, exact-origin BasicAuth lock, bare CR, 304, 30-min update, raw SUMMARY URL, quoted colons, override-first VEVENT', async () => {
+  // 1. Pre-URL octal / hex / integer / short IPv4 rejected
+  for (const badHost of ['010.0.0.1', '012.0.0.1', '0177.0.0.1', '100.0100.0.1', '0x7f000001', '2130706433', '127.1']) {
+    const cfg = parseCaldavConfig({
+      CALDAV_URL: `http://${badHost}:5232/alice/`,
+      CALDAV_USERNAME: 'alice',
+      CALDAV_PASSWORD: 'pw',
+    });
+    assert.equal(cfg.enabled, false, `Must reject non-canonical IPv4 ${badHost}`);
+  }
+
+  // 2. Exact-origin lock blocks multi-tenant duckdns.org & alternate-port Basic Auth leaks
+  let attackerCalled = false;
+  const ddnsFetch = createSafeCaldavFetch({
+    baseUrl: 'https://mycal.duckdns.org/dav/',
+    lookupFn: async () => ['93.184.216.34'],
+    fetchFn: async (input) => {
+      const url = String(input);
+      if (url.includes('attacker.duckdns.org') || url.includes(':8443')) {
+        attackerCalled = true;
+        return new Response('leaked', { status: 200 });
+      }
+      if (url.includes('/port')) {
+        return new Response(null, { status: 307, headers: { location: 'https://mycal.duckdns.org:8443/dav/' } });
+      }
+      if (url.includes('/304')) {
+        return new Response(null, { status: 304 });
+      }
+      return new Response(null, { status: 302, headers: { location: 'https://attacker.duckdns.org/steal' } });
+    },
+  });
+  await assert.rejects(
+    () => ddnsFetch('https://mycal.duckdns.org/dav/', { headers: { Authorization: 'Basic YWxpY2U6c2VjcmV0' } }),
+    /cross-domain/i
+  );
+  await assert.rejects(
+    () => ddnsFetch('https://mycal.duckdns.org/port', { headers: { Authorization: 'Basic YWxpY2U6c2VjcmV0' } }),
+    /cross-domain/i
+  );
+  assert.equal(attackerCalled, false);
+  const notMod = await ddnsFetch('https://mycal.duckdns.org/304');
+  assert.equal(notMod.status, 304);
+
+  // 3. Bare CR (\r) cannot inject RFC 5545 properties
+  const crInjected = buildVeventIcsString({
+    uid: 'cr-test-1',
+    summary: 'Sync\rATTENDEE:mailto:attacker@evil.example\rBEGIN:VALARM',
+    description: 'Note\rSUMMARY:Spoofed',
+    startMs: Date.parse('2026-12-27T10:00:00Z'),
+    endMs: Date.parse('2026-12-27T10:30:00Z'),
+  });
+  assert.doesNotMatch(crInjected, /\rATTENDEE:/);
+  assert.doesNotMatch(crInjected, /\rBEGIN:VALARM/);
+  assert.doesNotMatch(crInjected, /\rSUMMARY:Spoofed/);
+
+  // 4. Partial updateEvent preserves 30-min DURATION, raw SUMMARY URL, quoted colons in ATTENDEE/LOCATION, and ignores leading RECURRENCE-ID override
+  const complexIcs = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'BEGIN:VEVENT',
+    'UID:complex-1',
+    'RECURRENCE-ID:20261227T100000Z',
+    'DTSTART:20261227T110000Z',
+    'DTEND:20261227T120000Z',
+    'SUMMARY:Override Only',
+    'DESCRIPTION:OVERRIDE_DESC_MUST_NOT_LEAK',
+    'LOCATION:Wrong Override Room',
+    'SEQUENCE:99',
+    'END:VEVENT',
+    'BEGIN:VEVENT',
+    'UID:complex-1',
+    'DTSTART:20261226T100000Z',
+    'DURATION:PT30M',
+    'SUMMARY:Call https://meet.example.com/room-abc',
+    'DESCRIPTION:Master description',
+    'LOCATION;ALTREP="https://example.com/room":Room 1',
+    'ATTENDEE;CN="Team: Core":mailto:core@example.com',
+    'RRULE:FREQ=WEEKLY',
+    'SEQUENCE:2',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ].join('\r\n');
+
+  let updatedBody = '';
+  const updateProvider = new CaldavCalendarProvider({
+    config: {
+      enabled: true,
+      url: 'http://127.0.0.1:5232/alice/cal/',
+      username: 'alice',
+      password: 'pw',
+    },
+    timezone: 'Europe/Berlin',
+    fetchFn: async (_input, init) => {
+      const m = (init?.method || 'GET').toUpperCase();
+      if (m === 'REPORT') {
+        const esc = complexIcs.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        return new Response(
+          `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/alice/cal/complex-1.ics</d:href><d:propstat><d:prop><d:getetag>"e1"</d:getetag><c:calendar-data>${esc}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+          { status: 207, headers: { 'content-type': 'application/xml' } }
+        );
+      }
+      if (m === 'PUT') {
+        updatedBody = String(init?.body || '');
+        return new Response(null, { status: 204 });
+      }
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+
+  const updRes = await updateProvider.updateEvent({
+    eventId: 'complex-1',
+    description: 'Updated master description',
+  });
+  assert.match(updRes, /^Successfully updated/);
+  const unfolded = updatedBody.replace(/\r\n /g, '');
+  assert.match(unfolded, /DTSTART:20261226T100000Z/);
+  assert.match(unfolded, /DTEND:20261226T103000Z/, 'Must preserve 30-minute DURATION (not stretch to 60m)');
+  assert.match(unfolded, /SUMMARY:Call https:\/\/meet\.example\.com\/room-abc/, 'Must not redact SUMMARY URL');
+  assert.match(unfolded, /LOCATION:Room 1/, 'Must parse quoted colon ALTREP cleanly');
+  assert.match(unfolded, /ATTENDEE:mailto:core@example\.com/, 'Must preserve attendee with quoted colon in CN');
+  assert.match(unfolded, /RRULE:FREQ=WEEKLY/, 'Must preserve master RRULE');
+  assert.match(unfolded, /SEQUENCE:3/, 'Must increment master SEQUENCE (2 -> 3), not override (99)');
+  assert.doesNotMatch(unfolded, /OVERRIDE_DESC_MUST_NOT_LEAK/);
 });

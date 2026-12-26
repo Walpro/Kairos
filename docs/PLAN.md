@@ -93,10 +93,10 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
 | **S4** | Portable context (`USER.md` 1-tap proposals) & local/Tailscale MCP Server (read/write Vault, Inbox, Reminders, `action_ledger`) | 0.5 d | ✅ **DONE** |
 | **S5** | Multi-model router (`LLM_CHAIN`, canonical history translator, per-model tool profile, `npm run eval:model`) | 0.5–1 d | ✅ **DONE** |
 | **S6** | Forward-to-Kairos read-only `IMAP` adapter (zero `SMTP`, UID watermark, reuses `S3` pipeline) | 0.5 d | ✅ **DONE** |
-| **S7** | Optional two-way `CalDAV` provider (`tsdav` — defer if `.ics` + reminders suffice in dogfooding) | 0.5 d | ⬜ **NEXT** |
-| **S8** | 5-minute OSS onboarding (`npm run setup`, `vault.example/`, prototype cleanup, launch README) | 0.5 d | ⬜ |
+| **S7** | Optional two-way `CalDAV` provider (`tsdav` — defer if `.ics` + reminders suffice in dogfooding) | 0.5 d | ✅ **DONE** |
+| **S8** | 5-minute OSS onboarding (`npm run setup`, `vault.example/`, prototype cleanup, launch README) | 0.5 d | ⬜ **NEXT** |
 
-### Completed Slice Acceptance Criteria (`S0`–`S6`)
+### Completed Slice Acceptance Criteria (`S0`–`S7`)
 - **S0 — Hermetic Harness:**
   - *Given* an agent tries to read `.env` or write inside live `vault/`, *when* `pre_tool_guard.py` runs, *then* it emits `{"decision": "deny"}`.
   - *Given* `docker-compose.yml` contains any `0.0.0.0` or bare port mapping, *when* `verify.sh` runs, *then* it fails closed.
@@ -132,10 +132,15 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
   - *Given* a forwarded email arrives (plain text, safely stripped HTML, quoted-printable, RFC 2047 UTF-8, `message/rfc822`, and/or allowed attachments up to 15 MiB within a 20 MiB raw cap), *when* Kairos ingests it, *then* it feeds the exact `S3` zero-tool (`functionDeclarations: []`) extractor with `<untrusted_dropzone_content source="email">` framing, enforces fail-closed `IMAP_ALLOWED_SENDERS` across all envelope and unquoted `From` addresses when configured, and delivers `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons to the authorized primary Telegram chat.
   - *Given* `IMAP` is unconfigured or temporarily unreachable, *when* Kairos boots or runs `/status` / `/briefing`, *then* it degrades gracefully without crashing or leaking credentials in logs, and `/status` reports honest `IMAP` health/watermark state.
 
-### Next Slice Acceptance Criteria (`S7` — Optional Two-Way `CalDAV` Provider)
-- *Given* `CALENDAR_BACKEND=caldav` with `CALDAV_URL`, `CALDAV_USERNAME`, and `CALDAV_PASSWORD` (allowing operator LAN/Tailscale hosts like Nextcloud/Radicale/Baikal alongside public HTTPS endpoints), *when* `createCalendarTools` runs, *then* read/write calendar tools (`listCalendarEvents`, `createCalendarEvent`, `updateCalendarEvent`, `deleteCalendarEvent`) are registered with deterministic verified receipts and `<untrusted_calendar_content backend="caldav">` framing.
-- *Given* `CALENDAR_BACKEND=caldav` is configured, *when* `listEvents`, `createEvent`, `updateEvent`, or `deleteEvent` executes, *then* it cleanly maps iCalendar `VEVENT` objects (timed, all-day, recurring `RRULE`, `TRANSP:TRANSPARENT`) without leaking `CALDAV_PASSWORD` in logs/errors, and handles timeouts gracefully in `/briefing` and `/status`.
-- *Given* `CALENDAR_BACKEND=caldav` is incomplete or unreachable, *when* Kairos boots or runs `/status` / `/briefing`, *then* it degrades gracefully with honest misconfigured/degraded status and zero crashes.
+- **S7 — Optional Two-Way `CalDAV` Provider (`tsdav`):**
+  - *Given* `CALENDAR_BACKEND=caldav` with `CALDAV_URL`, `CALDAV_USERNAME`, and `CALDAV_PASSWORD` (plaintext HTTP restricted strictly to loopback/RFC1918/Tailscale/`host.docker.internal` with pre-`new URL()` octal/hex/integer/short IPv4 rejection), *when* `createCalendarTools` runs, *then* read/write calendar tools (`listCalendarEvents`, `createCalendarEvent`, `updateCalendarEvent`, `deleteCalendarEvent`) are registered with deterministic verified receipts gated on `!res.ok`, `<untrusted_calendar_content backend="caldav">` framing, while `mcp.ts` remains read-only (`listCalendarEvents` only).
+  - *Given* `CALENDAR_BACKEND=caldav` executes WebDAV requests or mutations, *when* `createSafeCaldavFetch` handles redirects/URLs, *then* all requests are locked strictly to exact `origin` (blocking Basic Auth leakage, TLS downgrade, and multi-tenant DDNS/port pivoting), public HTTPS pins DNS IPs to defeat rebinding TOCTOU, responses are capped at 10 MiB, `escapeIcsText` neutralizes CRLF and bare `\r` injection, `parseRawVeventFields` preserves `<1h`/`DURATION` durations, raw `SUMMARY` URLs, quoted colons, and master `VEVENT` selection, and stale cache serves `/briefing` cleanly while refusing mutating `PUT`/`DELETE` against stale ETags.
+  - *Given* `CALENDAR_BACKEND=caldav` is unconfigured, misconfigured, or unreachable, *when* Kairos boots or runs `/status` / `/briefing`, *then* it degrades gracefully with honest status and scrubbed secrets (zero crashes).
+
+### Next Slice Acceptance Criteria (`S8` — 5-Minute OSS Onboarding & Launch README)
+- *Given* a fresh self-hoster clones the repo, *when* they run `npm run setup` (interactive or `--non-interactive` with defaults/flags), *then* it creates `.env` (mode `0600`, never overwriting an existing `.env` without `--force`), copies `vault.example/*.example.md` into `vault/` only if absent (never overwriting personal notes), verifies prerequisites, and prints exact next steps to boot Kairos cleanly.
+- *Given* someone reads `README.md`, *when* they inspect the quickstart and architecture sections, *then* it clearly explains the dual-sided vendor-agnostic value prop (`LLM_CHAIN`, `none|ics|caldav|google`, read-only `IMAP` dropbox, encrypted Restic backups, Telegram Dropzone, Desktop MCP), 5-minute setup, security invariants, and links to an optional EU-hosted waitlist placeholder — with zero personal data or stale prototype leftovers.
+- *Given* the repository is cleaned up for OSS launch, *when* prototype leftovers (if any, e.g. obsolete `n8n/`, `docs/archive/`, `docs/kairos-architecture.html`) are inspected, *then* unused legacy artifacts are removed cleanly without breaking `docker-compose.yml`, `verify.sh`, or any live service.
 
 ### Upcoming Slices (Rolling-Wave Outline)
 - **S3 (Telegram Dropzone):** SQLite `pending_actions` table + inline `[✅ Save All]` / `[📥 Inbox Only]` / `[🗑 Ignore]` buttons surviving container restarts; zero-tool (`functionDeclarations: []`) structured extraction for PDFs, photos, voice notes, and forwarded messages; confirm-vs-ignore telemetry in `/status`.

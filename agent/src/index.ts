@@ -80,6 +80,9 @@ let deliverDropzoneProposalFn:
   | ((row: PendingActionRow, fallbackNotice?: string) => Promise<void>)
   | undefined;
 
+if (config.calendarBackend === 'caldav' && config.caldav.misconfiguredReason) {
+  console.warn(`[CalDAV] Misconfigured and disabled: ${config.caldav.misconfiguredReason}`);
+}
 if (config.imap.misconfiguredReason) {
   console.warn(
     `[IMAP] Misconfigured and disabled: ${scrubImapSecrets(config.imap.misconfiguredReason, [config.imap.password])}`

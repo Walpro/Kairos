@@ -112,18 +112,18 @@ export function createCalendarTools(
         }
         return {
           result: res,
-          receipt: `Calendar created: "${String(args.summary)}"`,
+          receipt: `Calendar created: "${String(args.summary).replace(/[\r\n\x00-\x1F\x7F\u0085\u2028\u2029\u202A-\u202E\u2066-\u2069]+/g, ' ').trim().slice(0, 120)}"`,
         };
       },
     },
     {
       declaration: {
         name: 'updateCalendarEvent',
-        description: 'Update an existing Google Calendar event using its eventId from listCalendarEvents.',
+        description: `Update an existing ${provider.backend === 'google' ? 'Google ' : ''}Calendar event using its eventId from listCalendarEvents.`,
         parametersJsonSchema: {
           type: 'object',
           properties: {
-            eventId: { type: 'string', description: 'Google Calendar event ID.' },
+            eventId: { type: 'string', description: 'Calendar event ID.' },
             summary: { type: 'string', description: 'New title (optional).' },
             startTimeIso: { type: 'string', description: 'New start ISO 8601 time (optional).' },
             endTimeIso: { type: 'string', description: 'New end ISO 8601 time (optional).' },
@@ -167,18 +167,18 @@ export function createCalendarTools(
         }
         return {
           result: res,
-          receipt: `Calendar updated: event ${String(args.eventId)}`,
+          receipt: `Calendar updated: event ${String(args.eventId).replace(/[\r\n\x00-\x1F\x7F\u0085\u2028\u2029\u202A-\u202E\u2066-\u2069]+/g, ' ').trim().slice(0, 120)}`,
         };
       },
     },
     {
       declaration: {
         name: 'deleteCalendarEvent',
-        description: 'Delete a Google Calendar event by its eventId.',
+        description: `Delete a ${provider.backend === 'google' ? 'Google ' : ''}Calendar event by its eventId.`,
         parametersJsonSchema: {
           type: 'object',
           properties: {
-            eventId: { type: 'string', description: 'Google Calendar event ID to delete.' },
+            eventId: { type: 'string', description: 'Calendar event ID to delete.' },
           },
           required: ['eventId'],
         },
@@ -191,7 +191,7 @@ export function createCalendarTools(
         }
         return {
           result: res,
-          receipt: `Calendar deleted: event ${eventId}`,
+          receipt: `Calendar deleted: event ${eventId.replace(/[\r\n\x00-\x1F\x7F\u0085\u2028\u2029\u202A-\u202E\u2066-\u2069]+/g, ' ').trim().slice(0, 120)}`,
         };
       },
     },

@@ -11,8 +11,10 @@ import {
   type ToolProfile,
 } from './llm';
 import {
+  parseCaldavConfig,
   parseCalendarBackend,
   parseIcsUrls,
+  type CaldavConfig,
   type CalendarBackendKind,
 } from './providers/calendar';
 
@@ -47,6 +49,7 @@ export interface AppConfig {
   mcpAuthToken?: string;
   calendarBackend: CalendarBackendKind;
   icsUrls: string[];
+  caldav: CaldavConfig;
   imap: ImapConfig;
   braveSearchApiKey?: string;
 }
@@ -127,6 +130,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     mcpAuthToken: env.MCP_AUTH_TOKEN?.trim() || undefined,
     calendarBackend: parseCalendarBackend(env.CALENDAR_BACKEND, env),
     icsUrls: parseIcsUrls(env.ICS_URLS),
+    caldav: parseCaldavConfig(env),
     imap: parseImapConfig(env),
     braveSearchApiKey: env.BRAVE_SEARCH_API_KEY?.trim() || undefined,
   };

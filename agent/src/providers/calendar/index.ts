@@ -11,11 +11,35 @@ import {
   type UpdateCalendarEventInput,
 } from '../../google';
 import {
+  CaldavCalendarProvider,
+  hasCaldavConfig,
+} from './caldav';
+import {
   IcsCalendarProvider,
   parseIcsUrls,
   redactUrlSecretsInText,
   type IcsCalendarProviderOptions,
 } from './ics';
+
+export {
+  CaldavCalendarProvider,
+  MAX_CALDAV_RESPONSE_BYTES,
+  DEFAULT_CALDAV_TIMEOUT_MS,
+  DEFAULT_CALDAV_CACHE_TTL_MS,
+  isAllowedPlaintextCaldavHost,
+  isSameCaldavSite,
+  parseCaldavConfig,
+  hasCaldavConfig,
+  scrubCaldavSecrets,
+  createSafeCaldavFetch,
+  escapeIcsText,
+  foldIcsLine,
+  sanitizeCaldavUid,
+  sanitizeRruleForIcs,
+  buildVeventIcsString,
+  type CaldavConfig,
+  type CaldavCalendarProviderOptions,
+} from './caldav';
 
 export {
   IcsCalendarProvider,
@@ -126,33 +150,6 @@ export class GoogleCalendarProvider implements CalendarProvider {
   }
 }
 
-export class UnimplementedCalendarProvider implements CalendarProvider {
-  readonly backend: CalendarBackendKind;
-  readonly enabled = false;
-  readonly readOnly = true;
-
-  constructor(backend: 'caldav') {
-    this.backend = backend;
-  }
-
-  async getStatus(): Promise<CalendarProviderStatus> {
-    return {
-      backend: this.backend,
-      status: 'missing',
-      detail: 'provider planned for upcoming slice',
-      readOnly: true,
-    };
-  }
-
-  formatStatusLine(status: CalendarProviderStatus): string {
-    return `⚠️ ${status.backend} (${status.detail})`;
-  }
-
-  async listEvents(): Promise<string> {
-    return `Calendar backend "${this.backend}" is not yet implemented.`;
-  }
-}
-
 export function parseCalendarBackend(
   raw: string | undefined,
   env: NodeJS.ProcessEnv = process.env
@@ -175,6 +172,7 @@ export function parseCalendarBackend(
   }
   if (hasGoogleCalendarConfig(env)) return 'google';
   if (parseIcsUrls(env.ICS_URLS).length > 0) return 'ics';
+  if (hasCaldavConfig(env)) return 'caldav';
   return 'none';
 }
 
@@ -191,6 +189,6 @@ export function createCalendarProvider(
     case 'ics':
       return new IcsCalendarProvider({ env, ...opts });
     case 'caldav':
-      return new UnimplementedCalendarProvider(backend);
+      return new CaldavCalendarProvider({ env, timezone: opts.timezone });
   }
 }
