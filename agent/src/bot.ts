@@ -15,6 +15,7 @@ import {
   type DropzoneExtractInput,
 } from './dropzone';
 import type { LlmClient } from './llm';
+import { scrubLlmSecrets } from './llm';
 import type { CalendarProvider } from './providers/calendar';
 import { runAgentTurn, type CalendarModeHint } from './runtime';
 import { isAuthorizedTelegramUser } from './security';
@@ -54,6 +55,7 @@ export interface CreateKairosBotDeps {
   modelChainLabel: string;
   mcpStatusLabel?: string;
   getImapStatusLabel?: () => string;
+  scrubSecrets?: Array<string | undefined>;
   startedAtMs?: number;
   nowFn?: () => Date;
   callApiOverride?: TelegramCallApiFn;
@@ -96,7 +98,7 @@ function getCalendarModeHint(provider: CalendarProvider): CalendarModeHint {
   return provider.readOnly ? 'readonly' : 'readwrite';
 }
 
-function scrubBotToken(text: string, botToken: string): string {
+export function scrubBotToken(text: string, botToken: string): string {
   let out = text;
   if (botToken) {
     out = out.split(botToken).join('[REDACTED_TOKEN]');
@@ -200,6 +202,8 @@ async function defaultDownloadTelegramFile(
 
 export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
   const token = deps.botToken || '000000000:TEST_OFFLINE_TOKEN';
+  const scrubError = (raw: string) =>
+    scrubLlmSecrets(scrubBotToken(raw, token), deps.scrubSecrets);
   const startedAtMs = deps.startedAtMs ?? Date.now();
   const nowFn = deps.nowFn ?? (() => new Date());
   const calendarMode = getCalendarModeHint(deps.calendarProvider);
@@ -227,6 +231,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
       llm: deps.llm,
       calendarProvider: deps.calendarProvider,
       now: nowFn(),
+      scrubErrorFn: scrubError,
     });
 
     const keyboard = Markup.inlineKeyboard([
@@ -501,7 +506,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     try {
       await deliverMorningBriefingToChat(chatId);
     } catch (err: any) {
-      const safeErr = scrubBotToken(err?.message || String(err), token);
+      const safeErr = scrubError(err?.message || String(err));
       console.error('[Briefing] Manual /briefing error:', safeErr);
       await ctx.reply(`Failed to send briefing: ${safeErr}`);
     }
@@ -855,7 +860,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
         `--- COMPLETE (model=${result.modelUsed}, hops=${result.hopCount}, receipts=${result.receipts.length}) ---`
       );
     } catch (err: any) {
-      const safeErr = scrubBotToken(err?.message || String(err), token);
+      const safeErr = scrubError(err?.message || String(err));
       console.error('Agent Turn Error:', safeErr);
       await ctx.reply(
         `I hit an error while reaching the AI models (${safeErr || 'unknown error'}). No unverified actions were taken.`

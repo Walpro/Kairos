@@ -5,7 +5,7 @@
 ## Start a New Chat Session With This Prompt
 
 ```text
-Read AGENTS.md, .agents/skills/ship-slice/SKILL.md, and docs/PLAN.md, inspect git log -n 5, and execute the next slice (S2 or the slice I name) using the 5-stage ship-slice pipeline.
+Read AGENTS.md, .agents/skills/ship-slice/SKILL.md, and docs/PLAN.md, inspect git log -n 5, and review current status or execute the next hardening/feature pass using the 5-stage ship-slice pipeline.
 ```
 
 ---

@@ -116,7 +116,33 @@ echo "[3/6] docker-compose.yml zero-public-port scan..."
 python3 - <<'PY'
 import re, sys
 
-allowed_prefixes = ("127.0.0.1:", "100.67.24.6:")
+BINDING_RE = re.compile(
+    r"^(?:127\.0\.0\.1|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\."
+    r"(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\."
+    r"(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])):"
+    r"([1-9]\d{0,4})(?::([1-9]\d{0,4})(?:\/(tcp|udp))?)?\Z"
+)
+
+def is_allowed_binding(entry):
+    if "0.0.0.0" in entry or entry.startswith("[::]"):
+        return False
+    m = BINDING_RE.match(entry)
+    if not m:
+        return False
+    p1 = int(m.group(1))
+    if not (1 <= p1 <= 65535):
+        return False
+    if m.group(2) is not None:
+        p2 = int(m.group(2))
+        if not (1 <= p2 <= 65535):
+            return False
+    return True
+
+def strip_quoted_key(stripped):
+    m = re.match(r"""^(['"])([^'"]+)\1\s*:(.*)$""", stripped)
+    if m:
+        return f"{m.group(2)}:{m.group(3)}"
+    return stripped
 
 def validate_compose_text(text, label="docker-compose.yml"):
     in_ports = False
@@ -127,9 +153,10 @@ def validate_compose_text(text, label="docker-compose.yml"):
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(raw_line) - len(raw_line.lstrip(" "))
-        if re.match(r"^network_mode\s*:\s*['\"]?host['\"]?\b", stripped):
+        norm = strip_quoted_key(stripped)
+        if re.match(r"^network_mode\s*:\s*['\"]?host['\"]?\b", norm):
             raise ValueError(f"network_mode: host forbidden at {label}:{lineno}")
-        m_ports = re.match(r"^ports\s*:(.*)$", stripped)
+        m_ports = re.match(r"^ports\s*:(.*)$", norm)
         if m_ports:
             inline_val = m_ports.group(1).strip()
             if inline_val:
@@ -140,7 +167,7 @@ def validate_compose_text(text, label="docker-compose.yml"):
                 if inner:
                     for item in inner.split(","):
                         entry = item.strip().strip('"').strip("'")
-                        if "0.0.0.0" in entry or entry.startswith("[::]") or not entry.startswith(allowed_prefixes):
+                        if not is_allowed_binding(entry):
                             raise ValueError(f"Disallowed inline port binding at {label}:{lineno}: {entry}")
                         checked += 1
                 in_ports = False
@@ -154,18 +181,29 @@ def validate_compose_text(text, label="docker-compose.yml"):
                 continue
             if stripped.startswith("-"):
                 entry = stripped[1:].strip().strip('"').strip("'")
-                if "0.0.0.0" in entry or entry.startswith("[::]"):
-                    raise ValueError(f"Public port binding at {label}:{lineno}: {entry}")
-                if not entry.startswith(allowed_prefixes):
-                    raise ValueError(f"Port binding must start with 127.0.0.1: or 100.67.24.6: at {label}:{lineno}: {entry}")
+                if not is_allowed_binding(entry):
+                    raise ValueError(f"Port binding must be 127.0.0.1 or Tailscale 100.64.0.0/10 at {label}:{lineno}: {entry}")
                 checked += 1
     return checked
 
 # Self-test scanner against bypass attempts
 for bad_yaml in (
     'services:\n  x:\n    ports: ["0.0.0.0:3000:3000"]\n',
+    'services:\n  x:\n    "ports": ["0.0.0.0:3000:3000"]\n',
     'services:\n  x:\n    ports: ["3000:3000"]\n',
+    'services:\n  x:\n    ports: ["[::]:3000:3000"]\n',
+    'services:\n  x:\n    ports: ["100.63.255.255:3000:3000"]\n',
+    'services:\n  x:\n    ports: ["100.128.0.0:3000:3000"]\n',
+    'services:\n  x:\n    ports: ["100.64.999.1:3000:3000"]\n',
+    'services:\n  x:\n    ports: ["100.64.01.1:3000:3000"]\n',
+    'services:\n  x:\n    ports: ["100.64.0.1:99999:3000"]\n',
+    'services:\n  x:\n    ports: ["100.64.0.1:abc:3000"]\n',
+    'services:\n  x:\n    ports: ["100.64.0.1:3000:3000trailing"]\n',
+    'services:\n  x:\n    ports: ["100.64.0.1:3000:3000 # comment"]\n',
+    'services:\n  x:\n    ports: ["127.0.0.1:invalid"]\n',
+    'services:\n  x:\n    ports: ["8.8.8.8:3000:3000"]\n',
     'services:\n  x:\n    network_mode: host\n',
+    'services:\n  x:\n    "network_mode": host\n',
 ):
     try:
         validate_compose_text(bad_yaml, "selftest")

@@ -4,6 +4,8 @@ import type { BriefingAgendaRow, KairosDb, ReminderRow } from './db';
 import { listCalendarEvents } from './google';
 import type { CalendarProvider } from './providers/calendar';
 import type { LlmClient } from './llm';
+import { scrubLlmSecrets } from './llm';
+import { safeVaultPath } from './security';
 import { formatLocalDateTime, formatLocalYmd } from './tools';
 import { readOpenInboxItems } from './tools/vaultTools';
 import { readUserProfileMarkdown } from './userProfile';
@@ -38,15 +40,59 @@ export interface BriefingDeps {
   now?: Date;
   calendarProvider?: CalendarProvider;
   listCalendarFn?: (opts: { maxResults: number; timeMinIso: string; timeMaxIso: string }) => Promise<string>;
+  scrubErrorFn?: (raw: string) => string;
+}
+
+function readRegularFileNoFollow(filePath: string, maxBytes: number = 64_000): { ok: true; text: string } | { ok: false; code: string } {
+  const noFollowFlag = (fs.constants as any).O_NOFOLLOW ?? 0;
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollowFlag);
+  } catch (err: any) {
+    return { ok: false, code: String(err?.code || 'ERR') };
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      return { ok: false, code: 'NOT_REGULAR_FILE' };
+    }
+    const size = Math.min(stat.size, maxBytes);
+    const buf = Buffer.allocUnsafe(size);
+    const bytesRead = fs.readSync(fd, buf, 0, size, 0);
+    return { ok: true, text: buf.subarray(0, bytesRead).toString('utf8') };
+  } catch (err: any) {
+    return { ok: false, code: String(err?.code || 'ERR') };
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Ignore close errors
+    }
+  }
 }
 
 export function readBackupStatus(vaultDir: string, now: Date = new Date()): BackupStatus {
-  const statusPath = path.join(vaultDir, '.backup_status.json');
-  if (!fs.existsSync(statusPath)) {
-    return { status: 'unknown', message: 'No backup status file recorded yet.' };
+  let statusPath: string;
+  try {
+    statusPath = safeVaultPath(vaultDir, '.backup_status.json', { allowInternalDotfiles: true });
+  } catch {
+    return { status: 'error', message: 'Refusing to read symlinked or unsafe .backup_status.json' };
+  }
+  const readRes = readRegularFileNoFollow(statusPath, 16_384);
+  if (!readRes.ok) {
+    if (readRes.code === 'ENOENT') {
+      return { status: 'unknown', message: 'No backup status file recorded yet.' };
+    }
+    if (readRes.code === 'ELOOP') {
+      return { status: 'error', message: 'Refusing to read symlinked .backup_status.json' };
+    }
+    if (readRes.code === 'NOT_REGULAR_FILE') {
+      return { status: 'error', message: 'Refusing to read non-regular .backup_status.json' };
+    }
+    return { status: 'error', message: 'Could not read .backup_status.json' };
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(statusPath, 'utf8')) as BackupStatus;
+    const parsed = JSON.parse(readRes.text) as BackupStatus;
     const refIso = parsed.lastSuccessIso || parsed.lastRunIso;
     if (refIso) {
       const refMs = Date.parse(refIso);
@@ -86,21 +132,41 @@ export function formatBackupStatusLine(status: BackupStatus): string {
 }
 
 function readGoalsSummary(vaultDir: string): string {
-  const goalsDir = path.join(vaultDir, '09-Goals');
-  if (!fs.existsSync(goalsDir)) return '';
+  let goalsDir: string;
   try {
-    const files = fs
-      .readdirSync(goalsDir)
-      .filter((f) => !f.startsWith('.') && f.toLowerCase().endsWith('.md'))
-      .sort();
-    if (files.length === 0) return '';
+    goalsDir = safeVaultPath(vaultDir, '09-Goals');
+  } catch {
+    return '';
+  }
+  let dirStat: fs.Stats;
+  try {
+    dirStat = fs.lstatSync(goalsDir);
+  } catch {
+    return '';
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return '';
+  try {
+    const entries = fs
+      .readdirSync(goalsDir, { withFileTypes: true })
+      .filter(
+        (entry) =>
+          !entry.isSymbolicLink() &&
+          entry.isFile() &&
+          !entry.name.startsWith('.') &&
+          entry.name.toLowerCase().endsWith('.md')
+      )
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (entries.length === 0) return '';
 
     const parts: string[] = [];
     let totalChars = 0;
-    for (const file of files) {
-      const text = fs.readFileSync(path.join(goalsDir, file), 'utf8').trim();
+    for (const entry of entries) {
+      const filePath = path.join(goalsDir, entry.name);
+      const fileRes = readRegularFileNoFollow(filePath, 16_384);
+      if (!fileRes.ok) continue;
+      const text = fileRes.text.trim();
       if (!text) continue;
-      const chunk = `[${file}]\n${text.slice(0, Math.max(0, 1500 - totalChars))}`;
+      const chunk = `[${entry.name}]\n${text.slice(0, Math.max(0, 1500 - totalChars))}`;
       parts.push(chunk);
       totalChars += chunk.length;
       if (totalChars >= 1500) break;
@@ -140,7 +206,9 @@ export async function gatherBriefingContext(deps: BriefingDeps): Promise<Briefin
       calendarSummary = await listCalendarEvents({ maxResults: 20, timeMinIso, timeMaxIso });
     }
   } catch (err: any) {
-    calendarSummary = `Error loading calendar: ${err?.message || String(err)}`;
+    const rawErr = err?.message || String(err);
+    const safeErr = deps.scrubErrorFn ? deps.scrubErrorFn(rawErr) : scrubLlmSecrets(rawErr);
+    calendarSummary = `Error loading calendar: ${safeErr}`;
   }
 
   const agendaItems = deps.db.listPendingBriefingAgenda(todayYmd);
@@ -242,7 +310,15 @@ Rules:
         ? ctx.agendaItems.map((a) => `- [${a.target_date}] ${a.text}`).join('\n')
         : 'None'
     }`,
-    `Calendar (Today & Tomorrow):\n<untrusted_calendar_content>\n${ctx.calendarSummary.replace(/<\/?untrusted_calendar_content[^>]*>/gi, '')}\n</untrusted_calendar_content>`,
+    `Calendar (Today & Tomorrow):\n<untrusted_calendar_content>\n${(() => {
+      let safeCal = ctx.calendarSummary;
+      let prev: string;
+      do {
+        prev = safeCal;
+        safeCal = safeCal.replace(/<\/?untrusted_calendar_content[^>]*>/gi, '');
+      } while (safeCal !== prev);
+      return safeCal;
+    })()}\n</untrusted_calendar_content>`,
     `Reminders Due Today (${ctx.todayReminders.length}):\n${
       ctx.todayReminders.length > 0
         ? ctx.todayReminders
@@ -278,7 +354,8 @@ Rules:
     }
   } catch (err: any) {
     fallbackUsed = true;
-    errorMsg = err?.message || String(err);
+    const rawErr = err?.message || String(err);
+    errorMsg = deps.scrubErrorFn ? deps.scrubErrorFn(rawErr) : scrubLlmSecrets(rawErr);
     console.error('[Briefing] LLM synthesis failed, sending deterministic fallback:', errorMsg);
     text = formatFallbackBriefing(
       ctx,

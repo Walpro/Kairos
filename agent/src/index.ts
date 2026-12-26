@@ -1,11 +1,11 @@
 import * as fs from 'fs';
 import * as http from 'http';
 import * as cron from 'node-cron';
-import { createKairosBot } from './bot';
+import { createKairosBot, scrubBotToken } from './bot';
 import { loadConfig } from './config';
 import { KairosDb, type PendingActionRow } from './db';
 import { ImapDropzonePoller, scrubImapSecrets } from './imap';
-import { createMultiModelLlmClient } from './llm';
+import { createMultiModelLlmClient, scrubLlmSecrets } from './llm';
 import { createKairosMcpServer, isMcpTokenConfigured } from './mcp';
 import { createCalendarProvider } from './providers/calendar';
 import { ToolRegistry } from './tools';
@@ -15,6 +15,17 @@ import { createVaultTools, ensureInboxExists } from './tools/vaultTools';
 import { createWebTools } from './tools/webTools';
 
 const config = loadConfig();
+const runtimeSecrets: Array<string | undefined> = [
+  config.geminiApiKey,
+  config.openaiApiKey,
+  config.ollamaApiKey,
+  config.imap.password,
+  config.caldav.password,
+  config.mcpAuthToken,
+  config.braveSearchApiKey,
+];
+const scrubRuntimeError = (err: unknown): string =>
+  scrubLlmSecrets(scrubBotToken((err as any)?.message || String(err), config.telegramBotToken), runtimeSecrets);
 for (const skipped of config.skippedLlmChain) {
   console.warn(
     `[LLM] Skipping ${skipped.entry.id} (${skipped.entry.toolProfile}): ${skipped.reason}.`
@@ -81,7 +92,7 @@ let deliverDropzoneProposalFn:
   | undefined;
 
 if (config.calendarBackend === 'caldav' && config.caldav.misconfiguredReason) {
-  console.warn(`[CalDAV] Misconfigured and disabled: ${config.caldav.misconfiguredReason}`);
+  console.warn(`[CalDAV] Misconfigured and disabled: ${scrubRuntimeError(config.caldav.misconfiguredReason)}`);
 }
 if (config.imap.misconfiguredReason) {
   console.warn(
@@ -119,12 +130,13 @@ const {
   modelChainLabel,
   mcpStatusLabel,
   getImapStatusLabel: () => imapPoller.getStatusLine(),
+  scrubSecrets: runtimeSecrets,
 });
 deliverUserProfileProposalFn = deliverUserProfileProposalToChat;
 deliverDropzoneProposalFn = deliverDropzoneProposalToChat;
 
 // Morning Briefing Cron (07:00 local time)
-cron.schedule(
+const briefingTask = cron.schedule(
   '0 7 * * *',
   async () => {
     console.log('Triggering 07:00 Morning Briefing...');
@@ -136,14 +148,14 @@ cron.schedule(
     try {
       await deliverMorningBriefingToChat(chatId);
     } catch (err) {
-      console.error('Morning Briefing Cron Error:', err);
+      console.error('Morning Briefing Cron Error:', scrubRuntimeError(err));
     }
   },
   { timezone: config.timezone }
 );
 
 // Reminder Cron (every minute — marks sent ONLY after Telegram delivery succeeds)
-cron.schedule('* * * * *', async () => {
+const reminderTask = cron.schedule('* * * * *', async () => {
   try {
     const due = db.getDueReminders(Date.now());
     for (const reminder of due) {
@@ -151,11 +163,14 @@ cron.schedule('* * * * *', async () => {
         await bot.telegram.sendMessage(reminder.chat_id, `🔔 Reminder\n\n${reminder.message}`);
         db.markReminderSent(reminder.id, Date.now());
       } catch (sendErr) {
-        console.error(`Failed to send reminder #${reminder.id} (will retry next minute):`, sendErr);
+        console.error(
+          `Failed to send reminder #${reminder.id} (will retry next minute):`,
+          scrubRuntimeError(sendErr)
+        );
       }
     }
   } catch (err) {
-    console.error('Reminder Cron Error:', err);
+    console.error('Reminder Cron Error:', scrubRuntimeError(err));
   }
 });
 
@@ -205,7 +220,7 @@ mcpServer.listen(config.mcpPort, config.mcpBindHost, () => {
 });
 
 bot.launch().catch((err) => {
-  console.error('Fatal Telegraf launch error:', err);
+  console.error('Fatal Telegraf launch error:', scrubRuntimeError(err));
   process.exit(1);
 });
 if (config.imap.enabled) {
@@ -218,13 +233,56 @@ console.log(
   `Kairos v2 agent running (models=${config.modelChainLabel}, calendar=${calendarProvider.backend}, imap=${config.imap.enabled ? 'on' : 'off'}, mcp=${mcpEnabled ? 'on' : 'off'}, tz=${config.timezone}).`
 );
 
+let shuttingDown = false;
+let dbClosed = false;
+let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+const closeDbOnce = () => {
+  if (dbClosed) return;
+  dbClosed = true;
+  if (fallbackTimer) {
+    clearTimeout(fallbackTimer);
+    fallbackTimer = null;
+  }
+  try {
+    db.close();
+  } catch {
+    // Ignore close errors during shutdown
+  }
+};
+
 const shutdown = (signal: string) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`Shutting down on ${signal}...`);
+  briefingTask.stop();
+  reminderTask.stop();
   imapPoller.stop();
-  bot.stop(signal);
-  healthServer.close();
-  mcpServer.close();
-  db.close();
+  try {
+    bot.stop(signal);
+  } catch {
+    // Ignore if bot.stop is called before bot.launch finishes initializing polling
+  }
+
+  let remainingServers = 2;
+  const onServerClosed = () => {
+    remainingServers--;
+    if (remainingServers <= 0) {
+      closeDbOnce();
+    }
+  };
+  fallbackTimer = setTimeout(closeDbOnce, 1500);
+  fallbackTimer.unref();
+
+  try {
+    healthServer.close(onServerClosed);
+  } catch {
+    onServerClosed();
+  }
+  try {
+    mcpServer.close(onServerClosed);
+  } catch {
+    onServerClosed();
+  }
 };
 process.once('SIGINT', () => shutdown('SIGINT'));
 process.once('SIGTERM', () => shutdown('SIGTERM'));
