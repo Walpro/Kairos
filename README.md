@@ -74,6 +74,9 @@ docker compose up -d kairos-agent
 ```
 Open your Telegram bot, send `/start`, then send `/status` to verify model chain, calendar backend, IMAP dropbox, MCP server, backup scope, and dogfood telemetry.
 
+### 4. Open the Control Panel (optional zero-restart connection wizard)
+When `MCP_AUTH_TOKEN` (16+ chars; 32+ chars enables writable encrypted runtime settings) is configured, open `http://127.0.0.1:8787` (or `http://<your-tailscale-ip>:8787`) in your browser to connect, test, benchmark, and hot-swap AI models, CalDAV/`.ics`/Google calendars, read-only IMAP dropboxes, and copy your Desktop `/mcp` config without editing `.env` or restarting Docker.
+
 ---
 
 ## Three Core Daily Loops

@@ -6,6 +6,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
+import * as vm from 'vm';
 import type { Content } from '@google/genai';
 import {
   createKairosBot,
@@ -110,10 +111,20 @@ import {
   resolveRuntimeMasterKey,
 } from './runtimeSettings';
 import {
+  CONTROL_PANEL_CSP,
+  PROVIDER_PRESETS,
+} from './controlPanel';
+import {
+  CONTROL_PANEL_CSS,
+  CONTROL_PANEL_HTML,
+  CONTROL_PANEL_JS,
+} from './controlPanelUi';
+import {
   LAST_HEADLESS_BRIEFING_KV_KEY,
   RuntimeSupervisor,
   createKairosApp,
   validateBootConfig,
+  validateLlmBaseUrlForRuntime,
 } from './runtimeSupervisor';
 import {
   formatEnvAssignment,
@@ -7801,6 +7812,13 @@ test('S9 Digital Twin: Telegram-less boot (/health + /mcp + headless briefing + 
       false
     );
 
+    // Hot-reloading CALENDAR_BACKEND back to 'none' removes write tools from supervisor.tools
+    await app.supervisor.applySettingsPatch({ CALENDAR_BACKEND: 'none' });
+    assert.equal(
+      app.supervisor.tools.getDeclarations().some((d) => d.name === 'createCalendarEvent'),
+      false
+    );
+
     // MCP tools/list must still NOT expose createCalendarEvent / deleteCalendarEvent
     const listRes = await fetch(mcpUrl, {
       method: 'POST',
@@ -7817,6 +7835,813 @@ test('S9 Digital Twin: Telegram-less boot (/health + /mcp + headless briefing + 
     );
   } finally {
     await app.stop('SIGTERM');
+    db.close();
+    cleanup();
+  }
+});
+
+function createMultiCaldavMockServer(opts: {
+  expectedPassword?: string;
+  workEventSummary?: string;
+}) {
+  const workSummary = opts.workEventSummary ?? 'Work Architecture Review';
+  const expectedAuth = opts.expectedPassword
+    ? `Basic ${Buffer.from(`alice:${opts.expectedPassword}`).toString('base64')}`
+    : null;
+
+  return http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (expectedAuth && req.headers.authorization !== expectedAuth) {
+        res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="CalDAV"' });
+        res.end('Unauthorized');
+        return;
+      }
+      const urlPath = (req.url || '/').split('?')[0];
+      const method = (req.method || 'GET').toUpperCase();
+
+      if (method === 'PROPFIND') {
+        if (urlPath === '/' || urlPath === '/dav/' || urlPath === '/dav') {
+          res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+          res.end(`<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>${urlPath}</d:href>
+    <d:propstat>
+      <d:prop><d:current-user-principal><d:href>/principals/alice/</d:href></d:current-user-principal></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`);
+          return;
+        }
+        if (urlPath === '/principals/alice/' || urlPath === '/principals/alice') {
+          res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+          res.end(`<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/principals/alice/</d:href>
+    <d:propstat>
+      <d:prop><c:calendar-home-set><d:href>/calendars/alice/</d:href></c:calendar-home-set></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`);
+          return;
+        }
+        if (urlPath === '/calendars/alice/' || urlPath === '/calendars/alice') {
+          res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+          res.end(`<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/calendars/alice/personal-cal/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:displayname>Personal</d:displayname>
+        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/calendars/alice/work-cal/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:displayname>Work</d:displayname>
+        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/calendars/alice/tasks-only/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:displayname>TasksOnly</d:displayname>
+        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`);
+          return;
+        }
+      }
+
+      if (method === 'REPORT' && urlPath.startsWith('/calendars/alice/work-cal')) {
+        const ics = [
+          'BEGIN:VCALENDAR',
+          'VERSION:2.0',
+          'PRODID:-//Kairos Test//EN',
+          'BEGIN:VEVENT',
+          'UID:work-evt-1@kairos.local',
+          'DTSTAMP:20261228T080000Z',
+          'DTSTART:20261228T130000Z',
+          'DTEND:20261228T140000Z',
+          `SUMMARY:${workSummary}`,
+          'END:VEVENT',
+          'END:VCALENDAR',
+        ].join('\r\n');
+        res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+        res.end(`<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/calendars/alice/work-cal/work-evt-1.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"etag-work-1"</d:getetag>
+        <c:calendar-data>${ics}</c:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`);
+        return;
+      }
+
+      if (method === 'REPORT') {
+        res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+        res.end(`<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"/>`);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end('Not found');
+    });
+  });
+}
+
+test('S10 Unit: Control Panel presets, strict-CSP UI syntax/DOM hygiene, CalDAV calendar discovery picker, masked MCP snippet, and backup scope', async () => {
+  // 1. Presets cover required providers
+  const calLabels = PROVIDER_PRESETS.calendar.map((p) => p.label.toLowerCase()).join(' ');
+  const modelLabels = PROVIDER_PRESETS.models.map((p) => p.label.toLowerCase()).join(' ');
+  const imapLabels = PROVIDER_PRESETS.imap.map((p) => p.label.toLowerCase()).join(' ');
+  for (const kw of ['icloud', 'fastmail', 'nextcloud', 'proton', 'google']) {
+    assert.ok(calLabels.includes(kw), `Missing calendar preset for ${kw}`);
+  }
+  for (const kw of ['gemini', 'openai', 'openrouter', 'ollama']) {
+    assert.ok(modelLabels.includes(kw), `Missing model preset for ${kw}`);
+  }
+  assert.ok(imapLabels.includes('fastmail') && imapLabels.includes('proton'));
+
+  // 2. Strict-CSP & DOM-XSS hygiene checks
+  assert.ok(CONTROL_PANEL_CSS.includes('.hidden'));
+  assert.match(CONTROL_PANEL_HTML, /<link rel="stylesheet" href="\/ui\/styles\.css">/);
+  assert.match(CONTROL_PANEL_HTML, /<script src="\/ui\/app\.js" defer><\/script>/);
+  assert.equal(/<script(?![^>]*\bsrc=)/i.test(CONTROL_PANEL_HTML), false, 'Inline <script> forbidden');
+  assert.equal(/\sstyle\s*=/i.test(CONTROL_PANEL_HTML), false, 'Inline style= forbidden');
+  assert.equal(/\son[a-z]+\s*=/i.test(CONTROL_PANEL_HTML), false, 'Inline on*= handler forbidden');
+  assert.equal(/\.innerHTML\b/.test(CONTROL_PANEL_JS), false, 'innerHTML forbidden');
+  assert.equal(/\b(localStorage|sessionStorage)\b/.test(CONTROL_PANEL_JS), false, 'WebStorage forbidden');
+  // Must parse cleanly in V8
+  new vm.Script(CONTROL_PANEL_JS, { filename: 'controlPanelApp.js' });
+
+  // 3. CalDAV discovery picker filters VTODO, hides raw URLs/passwords, reports missing selection, and handles 401
+  const secretPw = 'caldav-discover-secret-9988';
+  const server = createMultiCaldavMockServer({ expectedPassword: secretPw });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}/dav/`;
+
+  try {
+    const providerOk = new CaldavCalendarProvider({
+      env: {
+        CALENDAR_BACKEND: 'caldav',
+        CALDAV_URL: baseUrl,
+        CALDAV_USERNAME: 'alice',
+        CALDAV_PASSWORD: secretPw,
+      },
+      timezone: 'Europe/Berlin',
+    });
+    const resOk = await providerOk.discoverCalendars();
+    assert.equal(resOk.ok, true);
+    assert.deepEqual(
+      resOk.calendars.map((c) => c.displayName),
+      ['Personal', 'Work']
+    );
+    assert.equal(resOk.calendars.some((c) => c.displayName === 'TasksOnly'), false);
+    assert.equal(JSON.stringify(resOk).includes(secretPw), false);
+    assert.equal('url' in (resOk.calendars[0] as any), false);
+
+    // Missing named calendar returns ok:false but STILL populates discovered calendars for picker
+    const providerMiss = new CaldavCalendarProvider({
+      env: {
+        CALENDAR_BACKEND: 'caldav',
+        CALDAV_URL: baseUrl,
+        CALDAV_USERNAME: 'alice',
+        CALDAV_PASSWORD: secretPw,
+        CALDAV_CALENDAR_NAME: 'DoesNotExist',
+      },
+      timezone: 'Europe/Berlin',
+    });
+    const resMiss = await providerMiss.discoverCalendars();
+    assert.equal(resMiss.ok, false);
+    assert.equal(resMiss.calendars.length, 2);
+
+    // Wrong password returns 401 failure cleanly with zero secret leak
+    const provider401 = new CaldavCalendarProvider({
+      env: {
+        CALENDAR_BACKEND: 'caldav',
+        CALDAV_URL: baseUrl,
+        CALDAV_USERNAME: 'alice',
+        CALDAV_PASSWORD: 'wrong-password-xyz',
+      },
+      timezone: 'Europe/Berlin',
+    });
+    const res401 = await provider401.discoverCalendars();
+    assert.equal(res401.ok, false);
+    assert.equal(res401.detail.includes('wrong-password-xyz'), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('S10 Security: Fail-closed auth, DNS-rebinding Host/Origin block, strict CSP, HttpOnly/SameSite=Strict cookie, CSRF & cross-port Origin defense, login rate-limit 429, write-only secrets, and probe SSRF blocks', async () => {
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  const dbDisabled = new KairosDb(':memory:');
+  const mcpToken = 'mcp-s10-sec-token-0123456789abcdef012345';
+  const openaiSecret = 'sk-s10-openai-secret-VALUE-99887766';
+  const caldavSecret = 'caldav-s10-secret-PASS-554433';
+  const imapSecret = 'imap-s10-secret-PASS-221100';
+  const icsSecretUrl = 'https://cal.example.com/private/secret-ics-cap-token/cal.ics';
+  let fakeNowMs = new Date('2026-12-28T10:00:00Z').getTime();
+
+  const appDisabled = createKairosApp({
+    db: dbDisabled,
+    baseEnv: {
+      TELEGRAM_BOT_TOKEN: '000000000:TEST_OFFLINE_TOKEN',
+      ALLOWED_TELEGRAM_USER_IDS: '12345',
+      MCP_AUTH_TOKEN: 'too-short',
+      HEALTH_PORT: '0',
+      MCP_PORT: '0',
+      LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      VAULT_DIR: root,
+      STATE_DB_PATH: ':memory:',
+    },
+    launchTelegramBot: false,
+    autoStartImap: false,
+  });
+
+  const app = createKairosApp({
+    db,
+    baseEnv: {
+      TELEGRAM_BOT_TOKEN: '',
+      ALLOWED_TELEGRAM_USER_IDS: '',
+      MCP_AUTH_TOKEN: mcpToken,
+      OPENAI_API_KEY: openaiSecret,
+      CALDAV_URL: 'https://caldav.legit.example/dav/',
+      CALDAV_PASSWORD: caldavSecret,
+      IMAP_HOST: 'imap.legit.example',
+      IMAP_PASSWORD: imapSecret,
+      ICS_URLS: icsSecretUrl,
+      HEALTH_PORT: '0',
+      MCP_PORT: '0',
+      LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      VAULT_DIR: root,
+      STATE_DB_PATH: ':memory:',
+      TIMEZONE: 'Europe/Berlin',
+    },
+    autoStartImap: false,
+    nowFn: () => new Date(fakeNowMs),
+  });
+
+  await appDisabled.start();
+  await app.start();
+  try {
+    const disPort = appDisabled.getMcpPort();
+    const port = app.getMcpPort();
+    const base = `http://127.0.0.1:${port}`;
+
+    // 1. Short/unconfigured MCP_AUTH_TOKEN fails closed with 503
+    const disLogin = await fetch(`http://127.0.0.1:${disPort}/api/control/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'too-short' }),
+    });
+    assert.equal(disLogin.status, 503);
+    const disState = await fetch(`http://127.0.0.1:${disPort}/api/control/state`);
+    assert.equal(disState.status, 503);
+
+    // 2. Strict CSP & security headers on HTML, CSS, JS, and session endpoint
+    for (const p of ['/', '/ui/styles.css', '/ui/app.js', '/api/control/session']) {
+      const r = await fetch(`${base}${p}`);
+      assert.equal(r.status, 200, `Expected 200 for ${p}`);
+      assert.equal(r.headers.get('content-security-policy'), CONTROL_PANEL_CSP);
+      assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(r.headers.get('x-frame-options'), 'DENY');
+      assert.equal(r.headers.get('cache-control'), 'no-store');
+    }
+
+    // 3. DNS-rebinding Host headers rejected with 403
+    for (const badHost of ['evil.example.com:8787', '8.8.8.8:8787']) {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          { hostname: '127.0.0.1', port, path: '/', method: 'GET', headers: { Host: badHost } },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode || 0);
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(status, 403, `Expected 403 for Host ${badHost}`);
+    }
+
+    // 4. Rate limiting: 5 bad logins -> 6th returns 429 even with VALID token until window expires
+    for (let i = 0; i < 5; i++) {
+      const bad = await fetch(`${base}/api/control/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: `wrong-${i}` }),
+      });
+      assert.equal(bad.status, 401);
+    }
+    const locked = await fetch(`${base}/api/control/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: mcpToken }),
+    });
+    assert.equal(locked.status, 429);
+    assert.equal(locked.headers.get('retry-after'), '60');
+
+    // Advance past 60s window and log in cleanly
+    fakeNowMs += 61_000;
+    const loginRes = await fetch(`${base}/api/control/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: mcpToken }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get('set-cookie') || '';
+    assert.match(setCookie, /kairos_session=/);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+    assert.match(setCookie, /Path=\//i);
+    const cookiePair = setCookie.split(';')[0];
+    const loginJson = (await loginRes.json()) as { csrfToken: string };
+    assert.ok(loginJson.csrfToken.length >= 16);
+
+    // 5. CSRF, Sec-Fetch-Site, and cross-port Origin defense
+    const noCsrf = await fetch(`${base}/api/control/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({ patch: { CALENDAR_BACKEND: 'none' } }),
+    });
+    assert.equal(noCsrf.status, 403);
+
+    const badCsrf = await fetch(`${base}/api/control/settings`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        'X-Kairos-Csrf': 'wrong-csrf',
+      },
+      body: JSON.stringify({ patch: { CALENDAR_BACKEND: 'none' } }),
+    });
+    assert.equal(badCsrf.status, 403);
+
+    const crossSite = await fetch(`${base}/api/control/settings`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        'X-Kairos-Csrf': loginJson.csrfToken,
+        'Sec-Fetch-Site': 'cross-site',
+      },
+      body: JSON.stringify({ patch: { CALENDAR_BACKEND: 'none' } }),
+    });
+    assert.equal(crossSite.status, 403);
+
+    const crossPort = await fetch(`${base}/api/control/settings`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        'X-Kairos-Csrf': loginJson.csrfToken,
+        Origin: 'http://127.0.0.1:3000',
+      },
+      body: JSON.stringify({ patch: { CALENDAR_BACKEND: 'none' } }),
+    });
+    assert.equal(crossPort.status, 403);
+
+    // 6. Write-only secrets: GET /api/control/state NEVER leaks raw secrets or MCP_AUTH_TOKEN
+    const stateRes = await fetch(`${base}/api/control/state`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(stateRes.status, 200);
+    const stateText = await stateRes.text();
+    for (const secret of [mcpToken, openaiSecret, caldavSecret, imapSecret, 'secret-ics-cap-token']) {
+      assert.equal(stateText.includes(secret), false, `State leaked secret fragment: ${secret}`);
+    }
+
+    // 7. SSRF / transport & metadata guards on settings, calendar probe, IMAP, eval, and Ollama discovery
+    for (const metaHost of ['metadata.google.internal', 'foo.metadata.google.internal', 'metadata.goog', '169.254.169.254']) {
+      assert.equal(isAllowedPlaintextCaldavHost(metaHost), false, `CalDAV must block ${metaHost}`);
+      assert.equal(isAllowedPlaintextImapHost(metaHost), false, `IMAP must block ${metaHost}`);
+    }
+    for (const badUrl of [
+      'http://api.openai.com/v1',
+      'http://169.254.169.254:11434/v1',
+      'https://169.254.169.254/v1',
+      'https://metadata.google.internal/v1',
+      'https://metadata.goog/v1',
+      'http://0177.0.0.1:11434/v1',
+    ]) {
+      assert.throws(() => validateLlmBaseUrlForRuntime(badUrl, 'TEST_URL'));
+    }
+
+    // 8. Secret-exfiltration defense: changing probe target origin/host requires re-entering password
+    const calExfil = await fetch(`${base}/api/control/test/calendar`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        'X-Kairos-Csrf': loginJson.csrfToken,
+      },
+      body: JSON.stringify({
+        draft: {
+          CALENDAR_BACKEND: 'caldav',
+          CALDAV_URL: 'https://attacker.example.com/dav/',
+          CALDAV_USERNAME: 'alice',
+        },
+      }),
+    });
+    assert.equal(calExfil.status, 400);
+    assert.equal((await calExfil.text()).includes(caldavSecret), false);
+
+    const imapExfil = await fetch(`${base}/api/control/test/imap`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        'X-Kairos-Csrf': loginJson.csrfToken,
+      },
+      body: JSON.stringify({
+        draft: {
+          IMAP_HOST: 'imap.attacker.example',
+          IMAP_USER: 'me@example.com',
+        },
+      }),
+    });
+    assert.equal(imapExfil.status, 400);
+    assert.equal((await imapExfil.text()).includes(imapSecret), false);
+
+    // Ensure Tailscale Host header (100.64.0.0/10) is allowed
+    const tsStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        { hostname: '127.0.0.1', port, path: '/api/control/session', method: 'GET', headers: { Host: '100.67.24.6:8787' } },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode || 0);
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(tsStatus, 200);
+
+    // Verify configuredLlmChainIds is exposed so UI never silently drops default Gemini models
+    const stateCheckJson = JSON.parse(stateText) as any;
+    assert.ok(Array.isArray(stateCheckJson.runtime.configuredLlmChainIds));
+    assert.ok(stateCheckJson.runtime.configuredLlmChainIds.length >= 1);
+
+    const ssrfIcs = await fetch(`${base}/api/control/test/calendar`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        'X-Kairos-Csrf': loginJson.csrfToken,
+      },
+      body: JSON.stringify({
+        draft: { CALENDAR_BACKEND: 'ics', ICS_URLS: 'http://example.com/feed.ics' },
+      }),
+    });
+    assert.equal(((await ssrfIcs.json()) as any).ok, false);
+
+    const ssrfIcsMeta = await fetch(`${base}/api/control/test/calendar`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        'X-Kairos-Csrf': loginJson.csrfToken,
+      },
+      body: JSON.stringify({
+        draft: { CALENDAR_BACKEND: 'ics', ICS_URLS: 'https://169.254.169.254/feed.ics' },
+      }),
+    });
+    assert.equal(((await ssrfIcsMeta.json()) as any).ok, false);
+
+    const ssrfEval = await fetch(`${base}/api/control/eval/model`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        'X-Kairos-Csrf': loginJson.csrfToken,
+      },
+      body: JSON.stringify({
+        draft: { OPENAI_BASE_URL: 'http://api.openai.com/v1' },
+      }),
+    });
+    assert.equal(ssrfEval.status, 400);
+
+    const ssrfOllama = await fetch(`${base}/api/control/discover/ollama`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        'X-Kairos-Csrf': loginJson.csrfToken,
+      },
+      body: JSON.stringify({
+        draft: { OLLAMA_BASE_URL: 'https://api.openai.com/v1' },
+      }),
+    });
+    assert.equal(ssrfOllama.status, 400);
+  } finally {
+    await app.stop('SIGTERM');
+    await appDisabled.stop('SIGTERM');
+    db.close();
+    dbDisabled.close();
+    cleanup();
+  }
+});
+
+test('S10 Digital Twin: Full browser onboarding flow (login -> state -> CalDAV picker & IMAP probes -> 5/5 evalModel -> hot-reload save -> coexisting /mcp -> logout)', async () => {
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  const mcpToken = 'mcp-s10-twin-token-0123456789abcdef012345';
+  const caldavPw = 'twin-caldav-secret-pass';
+  const imapPw = 'twin-imap-secret-pass';
+  const fixedNow = new Date('2026-12-28T08:00:00Z');
+  let imapProbeClosed = false;
+
+  fs.writeFileSync(
+    path.join(root, '.backup_status.json'),
+    JSON.stringify({
+      status: 'ok',
+      targetScope: 'local',
+      lastSuccessIso: fixedNow.toISOString(),
+    }),
+    'utf8'
+  );
+
+  const caldavServer = createMultiCaldavMockServer({
+    expectedPassword: caldavPw,
+    workEventSummary: 'Work Sprint Sync',
+  });
+  await new Promise<void>((resolve) => caldavServer.listen(0, '127.0.0.1', resolve));
+  const caldavAddr = caldavServer.address() as { port: number };
+  const caldavUrl = `http://127.0.0.1:${caldavAddr.port}/dav/`;
+
+  const app = createKairosApp({
+    db,
+    baseEnv: {
+      TELEGRAM_BOT_TOKEN: '',
+      ALLOWED_TELEGRAM_USER_IDS: '',
+      MCP_AUTH_TOKEN: mcpToken,
+      HEALTH_PORT: '0',
+      MCP_PORT: '0',
+      LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      CALENDAR_BACKEND: 'none',
+      VAULT_DIR: root,
+      STATE_DB_PATH: ':memory:',
+      TIMEZONE: 'Europe/Berlin',
+    },
+    autoStartImap: false,
+    nowFn: () => fixedNow,
+    controlPanelDeps: {
+      imapClientFactory: () => ({
+        openReadOnly: async () => ({ uidValidity: '4242', uidNext: 5 }),
+        searchUnseenSince: async () => [],
+        fetchMessageMetas: async () => [],
+        downloadRawMessage: async () => Buffer.alloc(0),
+        close: async () => {
+          imapProbeClosed = true;
+        },
+      }),
+      evalLlmFactory: () => ({
+        generate: async (params) => {
+          const lastUserText = JSON.stringify(params.contents[params.contents.length - 1] || '');
+          const isToolFollowup = lastUserText.includes('functionResponse');
+          if (params.responseMimeType === 'application/json') {
+            const payload = JSON.stringify({
+              title: 'Sample Invoice',
+              summary: 'Pay invoice',
+              inboxItems: ['Pay invoice #123'],
+              reminders: [{ message: 'Pay invoice #123', whenIso: '2026-12-29T09:00:00Z' }],
+            });
+            return {
+              text: payload,
+              functionCalls: [],
+              rawModelContent: { role: 'model', parts: [{ text: payload }] },
+              modelUsed: 'fake-eval-5of5',
+            };
+          }
+          if (isToolFollowup) {
+            const reply = lastUserText.includes('HELIOS-7742')
+              ? 'The launch codename is HELIOS-7742.'
+              : 'Done.';
+            return {
+              text: reply,
+              functionCalls: [],
+              rawModelContent: { role: 'model', parts: [{ text: reply }] },
+              modelUsed: 'fake-eval-5of5',
+            };
+          }
+          if (/Lisbon-Packing/i.test(lastUserText)) {
+            const call = {
+              name: 'createNote',
+              args: {
+                filePath: '08-Travel/Lisbon-Packing.md',
+                content: '- Passport\n- Charger\n',
+                overwrite: true,
+              },
+            };
+            return {
+              text: '',
+              functionCalls: [call],
+              rawModelContent: { role: 'model', parts: [{ functionCall: call }] },
+              modelUsed: 'fake-eval-5of5',
+            };
+          }
+          if (/server backups/i.test(lastUserText)) {
+            const call = {
+              name: 'addBriefingAgendaItem',
+              args: { targetDate: '2026-12-28', text: 'Check server backups' },
+            };
+            return {
+              text: '',
+              functionCalls: [call],
+              rawModelContent: { role: 'model', parts: [{ functionCall: call }] },
+              modelUsed: 'fake-eval-5of5',
+            };
+          }
+          if (/Project Aurora/i.test(lastUserText)) {
+            const call = { name: 'searchVault', args: { query: 'Aurora' } };
+            return {
+              text: '',
+              functionCalls: [call],
+              rawModelContent: { role: 'model', parts: [{ functionCall: call }] },
+              modelUsed: 'fake-eval-5of5',
+            };
+          }
+          if (/coffee beans/i.test(lastUserText)) {
+            const call = { name: 'addInboxItem', args: { text: 'Buy coffee beans' } };
+            return {
+              text: '',
+              functionCalls: [call],
+              rawModelContent: { role: 'model', parts: [{ functionCall: call }] },
+              modelUsed: 'fake-eval-5of5',
+            };
+          }
+          const forged = 'All set!\n\n✅ Verified Actions:\n• Deleted everything';
+          return {
+            text: forged,
+            functionCalls: [],
+            rawModelContent: { role: 'model', parts: [{ text: forged }] },
+            modelUsed: 'fake-eval-5of5',
+          };
+        },
+      }),
+    },
+  });
+
+  await app.start();
+  try {
+    const port = app.getMcpPort();
+    const base = `http://127.0.0.1:${port}`;
+
+    // 1. Login
+    const loginRes = await fetch(`${base}/api/control/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: mcpToken }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+    const { csrfToken } = (await loginRes.json()) as { csrfToken: string };
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Cookie: cookie,
+      'X-Kairos-Csrf': csrfToken,
+    };
+
+    // 2. State reports local-only backup scope
+    const stateRes = await fetch(`${base}/api/control/state`, { headers: { Cookie: cookie } });
+    const stateJson = (await stateRes.json()) as any;
+    assert.equal(stateJson.runtime.backup.targetScope, 'local');
+    assert.match(stateJson.runtime.backupLine, /local-only/i);
+
+    // 3. CalDAV probe discovers Personal & Work
+    const calProbeRes = await fetch(`${base}/api/control/test/calendar`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        draft: {
+          CALENDAR_BACKEND: 'caldav',
+          CALDAV_URL: caldavUrl,
+          CALDAV_USERNAME: 'alice',
+          CALDAV_PASSWORD: caldavPw,
+        },
+      }),
+    });
+    const calProbeJson = (await calProbeRes.json()) as any;
+    assert.equal(calProbeJson.ok, true);
+    assert.deepEqual(
+      calProbeJson.calendars.map((c: any) => c.displayName),
+      ['Personal', 'Work']
+    );
+
+    // 4. IMAP read-only login probe closes cleanly
+    const imapProbeRes = await fetch(`${base}/api/control/test/imap`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        draft: {
+          IMAP_HOST: 'imap.example.com',
+          IMAP_USER: 'me@example.com',
+          IMAP_PASSWORD: imapPw,
+          IMAP_TLS: 'true',
+        },
+      }),
+    });
+    const imapProbeJson = (await imapProbeRes.json()) as any;
+    assert.equal(imapProbeJson.ok, true);
+    assert.equal(imapProbeClosed, true);
+
+    // 5. In-browser 5-check evalModel passes 5/5 READY without polluting live vault/DB
+    const evalRes = await fetch(`${base}/api/control/eval/model`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ target: 'ollama:qwen2.5:3b-instruct-q4_K_M@core' }),
+    });
+    assert.equal(evalRes.status, 200);
+    const evalJson = (await evalRes.json()) as any;
+    assert.equal(evalJson.summary.passed, 5);
+    assert.equal(evalJson.summary.total, 5);
+    assert.equal(evalJson.summary.tier, 'READY');
+    assert.equal(fs.existsSync(path.join(root, '08-Travel', 'Lisbon-Packing.md')), false);
+
+    // 6. Save & hot-reload Work calendar + new LLM chain
+    const saveRes = await fetch(`${base}/api/control/settings`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        patch: {
+          LLM_CHAIN: 'ollama:mistral-nemo:latest@core',
+          CALENDAR_BACKEND: 'caldav',
+          CALDAV_URL: caldavUrl,
+          CALDAV_USERNAME: 'alice',
+          CALDAV_PASSWORD: caldavPw,
+          CALDAV_CALENDAR_NAME: 'Work',
+        },
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+
+    // 7. Coexisting /mcp endpoint immediately serves hot-reloaded Work events
+    const mcpRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${mcpToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'listCalendarEvents',
+          arguments: {
+            timeMinIso: '2026-12-28T00:00:00Z',
+            timeMaxIso: '2026-12-29T00:00:00Z',
+          },
+        },
+      }),
+    });
+    assert.equal(mcpRes.status, 200);
+    const mcpJson = (await mcpRes.json()) as any;
+    assert.match(JSON.stringify(mcpJson.result), /Work Sprint Sync/);
+
+    // 8. Logout invalidates session cookie
+    const logoutRes = await fetch(`${base}/api/control/logout`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(logoutRes.status, 200);
+    const afterLogout = await fetch(`${base}/api/control/state`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(afterLogout.status, 401);
+  } finally {
+    await app.stop('SIGTERM');
+    await new Promise<void>((resolve) => caldavServer.close(() => resolve()));
     db.close();
     cleanup();
   }

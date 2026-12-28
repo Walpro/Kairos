@@ -1,8 +1,10 @@
 import * as fs from 'fs';
 import * as http from 'http';
+import * as net from 'net';
 import { createKairosBot, scrubBotToken } from './bot';
 import { runMorningBriefing } from './briefing';
 import { loadConfig, type AppConfig } from './config';
+import { createControlPanelHandler, type ControlPanelProbeHooks } from './controlPanel';
 import { KairosDb, type PendingActionRow } from './db';
 import {
   DeliveryRouter,
@@ -15,6 +17,7 @@ import { ImapDropzonePoller, scrubImapSecrets, type ImapConfig, type ImapMailbox
 import {
   createMultiModelLlmClient,
   scrubLlmSecrets,
+  validateOpenAiBaseUrl,
   type LlmClient,
   type LlmGenerateParams,
   type LlmGenerateResult,
@@ -22,12 +25,17 @@ import {
 import { createKairosMcpServer, isMcpTokenConfigured } from './mcp';
 import {
   createCalendarProvider,
+  extractRawHostBeforeUrlParse,
+  hasBackslashBeforePath,
+  isAllowedPlaintextCaldavHost,
+  isNonCanonicalNumericIpv4,
   normalizeIcsUrlScheme,
   parseIcsUrls,
   redactUrlSecretsInText,
   type CalendarProvider,
   type CalendarProviderStatus,
 } from './providers/calendar';
+import { isPrivateOrReservedIp } from './security';
 import {
   RuntimeSettingsReadOnlyError,
   RuntimeSettingsStore,
@@ -43,6 +51,45 @@ const MAX_KNOWN_SECRETS = 64;
 const ALLOWED_CALENDAR_BACKENDS = new Set(['none', 'ics', 'caldav', 'google']);
 const ALLOWED_BOOL_VALUES = new Set(['true', 'false', '1', '0', 'yes', 'no']);
 export const LAST_HEADLESS_BRIEFING_KV_KEY = 'last_headless_briefing_v1';
+
+export function validateLlmBaseUrlForRuntime(rawUrl: string, label: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (hasBackslashBeforePath(trimmed)) {
+    throw new Error(`Invalid ${label}: blocked backslash in URL authority.`);
+  }
+  const preParseHost = extractRawHostBeforeUrlParse(trimmed);
+  if (preParseHost && isNonCanonicalNumericIpv4(preParseHost)) {
+    throw new Error(`Invalid ${label}: blocked non-canonical numeric IPv4 host.`);
+  }
+  const normalized = validateOpenAiBaseUrl(trimmed);
+  const parsed = new URL(normalized);
+  const bareHost = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (
+    bareHost === 'metadata.google.internal' ||
+    bareHost.endsWith('.metadata.google.internal') ||
+    bareHost === 'metadata.goog' ||
+    bareHost.endsWith('.metadata.goog') ||
+    bareHost === '169.254.169.254'
+  ) {
+    throw new Error(`Invalid ${label}: cloud metadata host is blocked.`);
+  }
+  if (parsed.protocol === 'http:') {
+    if (!isAllowedPlaintextCaldavHost(bareHost)) {
+      throw new Error(
+        `Invalid ${label}: plaintext HTTP is allowed only for local, LAN, Tailscale, or host.docker.internal hosts.`
+      );
+    }
+    return normalized;
+  }
+  if (
+    !isAllowedPlaintextCaldavHost(bareHost) &&
+    net.isIP(bareHost) !== 0 &&
+    isPrivateOrReservedIp(bareHost)
+  ) {
+    throw new Error(`Invalid ${label}: private/reserved IP address is blocked.`);
+  }
+  return normalized;
+}
 
 export function validateBootConfig(config: AppConfig): { ok: boolean; reason?: string } {
   if (config.llmChain.length === 0) {
@@ -290,6 +337,9 @@ function validateCandidateRuntimeConfig(
   if (candidateConfig.imap.misconfiguredReason) {
     throw new Error(`Invalid IMAP configuration: ${scrub(candidateConfig.imap.misconfiguredReason)}`);
   }
+
+  validateLlmBaseUrlForRuntime(candidateConfig.openaiBaseUrl, 'OPENAI_BASE_URL');
+  validateLlmBaseUrlForRuntime(candidateConfig.ollamaBaseUrl, 'OLLAMA_BASE_URL');
 }
 
 export class RuntimeSupervisor {
@@ -534,6 +584,7 @@ export interface CreateKairosAppOptions {
   nowFn?: () => Date;
   warnFn?: (msg: string) => void;
   onFatalLaunchError?: (err: unknown) => void;
+  controlPanelDeps?: Partial<ControlPanelProbeHooks>;
 }
 
 export interface KairosAppHandle {
@@ -783,6 +834,16 @@ export function createKairosApp(opts: CreateKairosAppOptions = {}): KairosAppHan
     res.end();
   });
 
+  const controlPanelHandler = createControlPanelHandler({
+    authToken: initialConfig.mcpAuthToken,
+    db,
+    settingsStore,
+    supervisor,
+    deliveryRouter,
+    nowFn,
+    ...opts.controlPanelDeps,
+  });
+
   const mcpServer = createKairosMcpServer({
     authToken: initialConfig.mcpAuthToken,
     vaultDir: initialConfig.vaultDir,
@@ -795,6 +856,7 @@ export function createKairosApp(opts: CreateKairosAppOptions = {}): KairosAppHan
     onUserProfileProposalCreated: async (row) => {
       await deliveryRouter.deliverUserProfileProposal(row);
     },
+    fallbackHandler: controlPanelHandler,
   });
 
   const getBoundPort = (server: http.Server, fallback: number): number => {

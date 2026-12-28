@@ -114,6 +114,7 @@ export interface KairosMcpDeps {
   onUserProfileProposalCreated?: (row: PendingActionRow) => Promise<void>;
   resolveDefaultChatId?: () => string;
   getFallbackApprovalChatId?: () => string | null;
+  fallbackHandler?: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void> | void;
 }
 
 export function createMcpToolRegistry(deps: Omit<KairosMcpDeps, 'authToken' | 'nowFn'>): ToolRegistry {
@@ -495,6 +496,18 @@ export function createKairosMcpServer(deps: KairosMcpDeps): http.Server {
   return http.createServer(async (req, res) => {
     const reqPath = (req.url || '').split('?')[0];
     if (reqPath !== '/mcp') {
+      if (deps.fallbackHandler) {
+        try {
+          await deps.fallbackHandler(req, res);
+        } catch {
+          if (!res.headersSent) {
+            writeJson(res, 500, { error: 'Internal server error' });
+          } else {
+            res.end();
+          }
+        }
+        return;
+      }
       writeJson(res, 404, { error: 'Not found' });
       return;
     }

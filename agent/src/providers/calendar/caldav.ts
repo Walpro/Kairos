@@ -58,6 +58,18 @@ export interface CaldavCalendarProviderOptions {
   nowFn?: () => Date;
 }
 
+export interface DiscoveredCaldavCalendar {
+  displayName: string;
+  slug: string;
+  selected: boolean;
+}
+
+export interface CaldavDiscoveryResult {
+  ok: boolean;
+  detail: string;
+  calendars: DiscoveredCaldavCalendar[];
+}
+
 function parseIpv4Octets(host: string): number[] | null {
   const parts = host.split('.');
   if (parts.length !== 4) return null;
@@ -84,6 +96,15 @@ export function isAllowedPlaintextCaldavHost(rawHost: string): boolean {
   const host = trimmed.replace(/^\[/, '').replace(/\]$/, '').replace(/\.$/, '');
   if (!host) return false;
 
+  if (
+    host === 'metadata.google.internal' ||
+    host.endsWith('.metadata.google.internal') ||
+    host === 'metadata.goog' ||
+    host.endsWith('.metadata.goog') ||
+    host === '169.254.169.254'
+  ) {
+    return false;
+  }
   if (host === 'localhost' || host === 'host.docker.internal' || host === '::1') {
     return true;
   }
@@ -157,7 +178,7 @@ export function scrubCaldavSecrets(
   return out;
 }
 
-function hasBackslashBeforePath(rawUrl: string): boolean {
+export function hasBackslashBeforePath(rawUrl: string): boolean {
   if (/[\x00-\x1F\x7F]/.test(rawUrl)) return true;
   const trimmed = rawUrl.trim();
   const schemeMatch = /^[A-Za-z][A-Za-z0-9+.-]*:(.*)$/.exec(trimmed);
@@ -170,7 +191,7 @@ function hasBackslashBeforePath(rawUrl: string): boolean {
   return authority.includes('\\');
 }
 
-function extractRawHostBeforeUrlParse(rawUrl: string): string | null {
+export function extractRawHostBeforeUrlParse(rawUrl: string): string | null {
   const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/*([^/?#\\]+)/.exec(rawUrl.trim());
   if (!m) return null;
   let authority = m[1];
@@ -187,7 +208,7 @@ function extractRawHostBeforeUrlParse(rawUrl: string): string | null {
   return colonIdx === -1 ? authority : authority.slice(0, colonIdx);
 }
 
-function isNonCanonicalNumericIpv4(rawHost: string): boolean {
+export function isNonCanonicalNumericIpv4(rawHost: string): boolean {
   const h = rawHost.trim().toLowerCase().replace(/\.$/, '');
   if (!h || h.startsWith('[')) return false;
   // Single integer (decimal or hex), e.g. 2130706433 or 0x7f000001
@@ -1184,6 +1205,112 @@ export class CaldavCalendarProvider implements CalendarProvider {
         };
       }
       throw new Error(safeErr);
+    }
+  }
+
+  async discoverCalendars(): Promise<CaldavDiscoveryResult> {
+    if (this.config.misconfiguredReason) {
+      return {
+        ok: false,
+        detail: sanitizeSingleLine(this.scrub(this.config.misconfiguredReason), 160),
+        calendars: [],
+      };
+    }
+    if (!this.config.enabled) {
+      return {
+        ok: false,
+        detail: 'CALDAV_URL, CALDAV_USERNAME, and CALDAV_PASSWORD are required.',
+        calendars: [],
+      };
+    }
+
+    const wanted = this.config.calendarName?.trim().toLowerCase() || '';
+    const client = this.createClient();
+    try {
+      await client.login();
+      const allCalendars = await client.fetchCalendars();
+      const veventCalendars = allCalendars.filter((cal) => {
+        if (!Array.isArray(cal.components) || cal.components.length === 0) return true;
+        return cal.components.some((c) => String(c).toUpperCase() === 'VEVENT');
+      });
+      const calendars: DiscoveredCaldavCalendar[] = veventCalendars.map((cal) => {
+        let slug = '';
+        try {
+          const segs = decodeURIComponent(new URL(cal.url).pathname).split('/').filter(Boolean);
+          slug = sanitizeSingleLine(this.scrub(segs.at(-1) || ''), 80);
+        } catch {
+          slug = '';
+        }
+        const rawDisplay = typeof cal.displayName === 'string' ? cal.displayName.trim() : '';
+        const displayName = sanitizeSingleLine(this.scrub(rawDisplay || slug || 'CalDAV'), 80);
+        const selected = !wanted
+          ? true
+          : displayName.toLowerCase() === wanted || slug.toLowerCase() === wanted;
+        return { displayName, slug, selected };
+      });
+
+      if (wanted && veventCalendars.length > 0 && !calendars.some((c) => c.selected)) {
+        return {
+          ok: false,
+          detail: `Connected, but calendar "${sanitizeSingleLine(this.scrub(this.config.calendarName!), 60)}" was not found on server.`,
+          calendars,
+        };
+      }
+      if (calendars.length > 0) {
+        const names = calendars.map((c) => c.displayName).join(', ').slice(0, 120);
+        return {
+          ok: true,
+          detail: `Connected — discovered ${calendars.length} calendar(s) (${names}).`,
+          calendars,
+        };
+      }
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      const errName = String(err?.name || '');
+      const errCode = String(err?.code || err?.cause?.code || '');
+      if (
+        isAuthError(err) ||
+        errName === 'AbortError' ||
+        errName === 'TimeoutError' ||
+        /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ETIMEDOUT)$/.test(errCode) ||
+        /Blocked |Unsupported |Invalid |exceeds maximum|aborted|timeout|ECONNREFUSED|ENOTFOUND/i.test(msg)
+      ) {
+        return {
+          ok: false,
+          detail: sanitizeSingleLine(this.scrub(msg), 160),
+          calendars: [],
+        };
+      }
+    }
+
+    try {
+      const fallbackCal: DAVCalendar = {
+        url: ensureTrailingSlash(this.config.url),
+        displayName: this.config.calendarName || 'CalDAV',
+        components: ['VEVENT'],
+      };
+      const objs = await client.fetchCalendarObjects({
+        calendar: fallbackCal,
+        useMultiGet: false,
+        urlFilter: (u) => Boolean(u && !u.endsWith('/')),
+      });
+      return {
+        ok: true,
+        detail: `Connected directly to calendar collection (${objs.length} event object(s)).`,
+        calendars: [
+          {
+            displayName: sanitizeSingleLine(this.scrub(String(fallbackCal.displayName)), 80),
+            slug: '',
+            selected: true,
+          },
+        ],
+      };
+    } catch (err2: any) {
+      return {
+        ok: false,
+        detail: sanitizeSingleLine(this.scrub(err2?.message || String(err2)), 160),
+        calendars: [],
+      };
     }
   }
 

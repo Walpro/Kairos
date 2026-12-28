@@ -28,6 +28,9 @@ export {
   DEFAULT_CALDAV_CACHE_TTL_MS,
   isAllowedPlaintextCaldavHost,
   isSameCaldavSite,
+  hasBackslashBeforePath,
+  extractRawHostBeforeUrlParse,
+  isNonCanonicalNumericIpv4,
   parseCaldavConfig,
   hasCaldavConfig,
   scrubCaldavSecrets,
@@ -39,6 +42,8 @@ export {
   buildVeventIcsString,
   type CaldavConfig,
   type CaldavCalendarProviderOptions,
+  type DiscoveredCaldavCalendar,
+  type CaldavDiscoveryResult,
 } from './caldav';
 
 export {

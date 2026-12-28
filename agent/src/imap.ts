@@ -114,6 +114,15 @@ export function isAllowedPlaintextImapHost(rawHost: string): boolean {
   const host = trimmed.replace(/^\[/, '').replace(/\]$/, '').replace(/\.$/, '');
   if (!host) return false;
 
+  if (
+    host === 'metadata.google.internal' ||
+    host.endsWith('.metadata.google.internal') ||
+    host === 'metadata.goog' ||
+    host.endsWith('.metadata.goog') ||
+    host === '169.254.169.254'
+  ) {
+    return false;
+  }
   if (host === 'localhost' || host === 'host.docker.internal' || host === '::1') {
     return true;
   }
@@ -901,14 +910,30 @@ export function createImapFlowClient(config: ImapConfig): ImapMailboxClient {
       }
       if (connected) {
         connected = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
         try {
-          await client.logout();
+          await Promise.race([
+            client.logout(),
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => reject(new Error('IMAP logout timeout')), 2000);
+              timer.unref?.();
+            }),
+          ]);
         } catch {
           try {
             client.close();
           } catch {
             // Ignore close error
           }
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } else {
+        // Force-close underlying socket even if connect() never resolved (e.g., tarpit timeout)
+        try {
+          client.close();
+        } catch {
+          // Ignore close error
         }
       }
     },

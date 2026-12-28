@@ -76,7 +76,7 @@ app
   .then(() => {
     console.log(`Health check server listening on 127.0.0.1:${app.getHealthPort()}`);
     console.log(
-      `Personal MCP server listening on ${config.mcpBindHost}:${app.getMcpPort()}/mcp (auth=${mcpEnabled ? 'enabled' : 'fail-closed-disabled'})`
+      `Control Panel & Personal MCP server listening on ${config.mcpBindHost}:${app.getMcpPort()} (/, /mcp; auth=${mcpEnabled ? 'enabled' : 'fail-closed-disabled'})`
     );
     if (config.imap.enabled) {
       console.log(

@@ -92,12 +92,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   );
   const modelChainLabel = formatLlmChainLabel(llmChain);
 
-  const healthPortRaw = Number(env.HEALTH_PORT || '8080');
-  const healthPort = Number.isInteger(healthPortRaw) && healthPortRaw > 0 ? healthPortRaw : 8080;
+  const healthPortRaw = env.HEALTH_PORT !== undefined && env.HEALTH_PORT.trim() !== ''
+    ? Number(env.HEALTH_PORT)
+    : 8080;
+  const healthPort =
+    Number.isInteger(healthPortRaw) && healthPortRaw >= 0 && healthPortRaw <= 65535
+      ? healthPortRaw
+      : 8080;
 
-  const mcpPortRaw = Number(env.MCP_PORT || '8787');
+  const mcpPortRaw = env.MCP_PORT !== undefined && env.MCP_PORT.trim() !== ''
+    ? Number(env.MCP_PORT)
+    : 8787;
   const mcpPort =
-    Number.isInteger(mcpPortRaw) && mcpPortRaw > 0 && mcpPortRaw <= 65535 ? mcpPortRaw : 8787;
+    Number.isInteger(mcpPortRaw) && mcpPortRaw >= 0 && mcpPortRaw <= 65535 ? mcpPortRaw : 8787;
 
   const rawBind = (env.MCP_BIND_HOST || '127.0.0.1').trim();
   const isTailscaleBind =
