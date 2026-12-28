@@ -96,6 +96,26 @@ import {
 } from './providers/calendar';
 import { buildSystemInstruction, runAgentTurn, stripSpoofedReceipts } from './runtime';
 import {
+  DeliveryRouter,
+  LOCAL_FALLBACK_CHAT_ID,
+  createDisabledTelegramChannel,
+} from './delivery';
+import {
+  ALLOWED_RUNTIME_SETTING_KEYS,
+  RuntimeSettingsReadOnlyError,
+  RuntimeSettingsStore,
+  decryptRuntimeSecret,
+  encryptRuntimeSecret,
+  maskSecretHint,
+  resolveRuntimeMasterKey,
+} from './runtimeSettings';
+import {
+  LAST_HEADLESS_BRIEFING_KV_KEY,
+  RuntimeSupervisor,
+  createKairosApp,
+  validateBootConfig,
+} from './runtimeSupervisor';
+import {
   formatEnvAssignment,
   parseSetupCliArgs,
   runKairosSetup,
@@ -7129,5 +7149,675 @@ test('H4 Hardening: extractGeminiResponseText, URL-encoded scrubLlmSecrets, Drop
     console.error = origErr;
     db.close();
     fs.rmSync(tmpVault, { recursive: true, force: true });
+  }
+});
+
+test('S9 Unit: RuntimeSettingsStore HKDF+AES-256-GCM encryption, write-only redaction, reset/clear semantics, and DeliveryRouter fan-out', async () => {
+  const db = new KairosDb(':memory:');
+  const masterKey = 'k-master-key-0123456789abcdef0123456789abcdef';
+  const mcpToken = 'mcp-fallback-token-0123456789abcdef0123456789';
+  const openaiSecret = 'sk-test-secret-value-9876543210zy';
+  const icsSecretUrl = 'https://cal.example.com/private/super-secret-token-xyz/feed.ics';
+  const imapSecret = 'imap-app-pass-ultra-secret-42';
+
+  try {
+    // Master key precedence: KAIROS_MASTER_KEY > MCP_AUTH_TOKEN >= 32 > read-only
+    assert.deepEqual(
+      resolveRuntimeMasterKey({ KAIROS_MASTER_KEY: masterKey, MCP_AUTH_TOKEN: mcpToken }),
+      { writable: true, source: 'KAIROS_MASTER_KEY', keyMaterial: masterKey }
+    );
+    assert.deepEqual(resolveRuntimeMasterKey({ MCP_AUTH_TOKEN: mcpToken }), {
+      writable: true,
+      source: 'MCP_AUTH_TOKEN',
+      keyMaterial: mcpToken,
+    });
+    assert.equal(resolveRuntimeMasterKey({ MCP_AUTH_TOKEN: 'too-short-token' }).writable, false);
+    assert.equal(resolveRuntimeMasterKey({}).writable, false);
+
+    // Direct AEAD roundtrip (including empty string)
+    const ct = encryptRuntimeSecret(masterKey, 'OPENAI_API_KEY', openaiSecret);
+    assert.match(ct, /^enc:v1:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/);
+    assert.equal(ct.includes(openaiSecret), false);
+    assert.equal(decryptRuntimeSecret(masterKey, 'OPENAI_API_KEY', ct), openaiSecret);
+
+    const ctEmpty = encryptRuntimeSecret(masterKey, 'OPENAI_API_KEY', '');
+    assert.match(ctEmpty, /^enc:v1:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:$/);
+    assert.equal(decryptRuntimeSecret(masterKey, 'OPENAI_API_KEY', ctEmpty), '');
+
+    // Store commit, raw SQLite encryption check, clear vs reset semantics, and write-only snapshot
+    const store = new RuntimeSettingsStore({
+      db,
+      baseEnv: {
+        KAIROS_MASTER_KEY: masterKey,
+        OPENAI_API_KEY: 'sk-env-default-value-0000111122223333',
+        CALENDAR_BACKEND: 'none',
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      },
+    });
+    assert.equal(store.isWritable(), true);
+
+    const patch = store.validatePatchInput({
+      OPENAI_API_KEY: openaiSecret,
+      ICS_URLS: icsSecretUrl,
+      IMAP_PASSWORD: imapSecret,
+      CALENDAR_BACKEND: 'ics',
+    });
+    store.commitValidatedPatch(patch, 1_700_000_000_000);
+
+    // Raw DB rows must never contain plaintext secrets
+    for (const secretKey of ['OPENAI_API_KEY', 'ICS_URLS', 'IMAP_PASSWORD']) {
+      const rawRow = db.getRuntimeSetting(secretKey);
+      assert.ok(rawRow, `Expected row for ${secretKey}`);
+      assert.equal(rawRow.is_secret, 1);
+      assert.ok(rawRow.value.startsWith('enc:v1:'));
+    }
+    assert.equal(db.getRuntimeSetting('OPENAI_API_KEY')!.value.includes(openaiSecret), false);
+    assert.equal(db.getRuntimeSetting('ICS_URLS')!.value.includes('super-secret-token'), false);
+    assert.equal(db.getRuntimeSetting('IMAP_PASSWORD')!.value.includes(imapSecret), false);
+
+    // Effective env decrypts cleanly
+    const eff = store.buildEffectiveEnv();
+    assert.equal(eff.OPENAI_API_KEY, openaiSecret);
+    assert.equal(eff.ICS_URLS, icsSecretUrl);
+    assert.equal(eff.IMAP_PASSWORD, imapSecret);
+    assert.equal(eff.CALENDAR_BACKEND, 'ics');
+
+    // Public snapshot never exposes secret values or URL tokens
+    const snap = store.getPublicSettingsSnapshot();
+    assert.equal(snap.writable, true);
+    assert.equal(snap.keySource, 'KAIROS_MASTER_KEY');
+    assert.deepEqual(snap.corruptedKeys, []);
+    const serialized = JSON.stringify(snap);
+    assert.equal(serialized.includes(openaiSecret), false);
+    assert.equal(serialized.includes(imapSecret), false);
+    assert.equal(serialized.includes('super-secret-token'), false);
+    assert.equal(serialized.includes('cal.example.com'), false);
+    assert.equal(serialized.includes('sk-env-default'), false);
+    assert.equal('value' in snap.settings.OPENAI_API_KEY, false);
+    assert.equal(snap.settings.OPENAI_API_KEY.source, 'ui');
+    assert.equal(snap.settings.OPENAI_API_KEY.hint, '••••••••zy');
+    assert.equal(snap.settings.ICS_URLS.hint, '1 feed(s) configured');
+    assert.equal(maskSecretHint('IMAP_PASSWORD', 'short-pw'), '••••••••');
+    assert.equal(snap.settings.CALENDAR_BACKEND.value, 'ics');
+    assert.equal(ALLOWED_RUNTIME_SETTING_KEYS.has('TELEGRAM_BOT_TOKEN'), false);
+
+    // Explicit "" shadows baseEnv; null resets back to baseEnv
+    store.commitValidatedPatch(store.validatePatchInput({ OPENAI_API_KEY: '' }));
+    assert.equal(store.buildEffectiveEnv().OPENAI_API_KEY, '');
+    assert.equal(store.getPublicSettingsSnapshot().settings.OPENAI_API_KEY.configured, false);
+    assert.equal(store.getPublicSettingsSnapshot().settings.OPENAI_API_KEY.source, 'ui');
+
+    store.commitValidatedPatch(store.validatePatchInput({ OPENAI_API_KEY: null }));
+    assert.equal(
+      store.buildEffectiveEnv().OPENAI_API_KEY,
+      'sk-env-default-value-0000111122223333'
+    );
+    assert.equal(store.getPublicSettingsSnapshot().settings.OPENAI_API_KEY.source, 'env');
+
+    // DeliveryRouter with disabled Telegram runs headless briefing, queues pull cards, leaves reminders unsent
+    let headlessRuns = 0;
+    const router = new DeliveryRouter({
+      channels: [createDisabledTelegramChannel('unit test disabled')],
+      runHeadlessBriefing: async () => {
+        headlessRuns++;
+      },
+    });
+    assert.equal(router.hasEnabledPushChannel(), false);
+    assert.equal(router.isChannelEnabled('telegram'), false);
+    assert.equal(router.formatStatusLine(), 'telegram: off');
+
+    const bRes = await router.deliverMorningBriefing(null);
+    assert.deepEqual(bRes, { deliveredCount: 0, persistedHeadless: true });
+    assert.equal(headlessRuns, 1);
+
+    const fakePending = db.createPendingAction({
+      chatId: LOCAL_FALLBACK_CHAT_ID,
+      kind: 'dropzone',
+      sourceKind: 'email',
+      payloadJson: JSON.stringify({ summary: 'Test' }),
+      createdAtMs: 1000,
+    });
+    const dzRes = await router.deliverDropzoneProposal(fakePending);
+    assert.deepEqual(dzRes, { deliveredCount: 0, queuedForPull: true });
+    const upRes = await router.deliverUserProfileProposal(fakePending);
+    assert.deepEqual(upRes, { deliveredCount: 0, queuedForPull: true });
+
+    const remAdded = db.addReminder(LOCAL_FALLBACK_CHAT_ID, 'Check taxes', 1000);
+    const remRow = db.getDueReminders(2000).find((r) => r.id === remAdded.id)!;
+    assert.equal(await router.deliverReminder(remRow), false);
+    assert.equal(db.getDueReminders(2000).length, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test('S9 Security: Cross-key AAD swap defense, short master-key downgrade block, disallowed key injection, corrupted ciphertext resilience, and atomic rollback on invalid reload', async () => {
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  const warnings: string[] = [];
+  const masterKey = 'k-sec-master-key-abcdef0123456789abcdef012345';
+  const strongMcp = 'mcp-strong-token-abcdef0123456789abcdef012345';
+  const imapSecret = 'imap-secret-password-XYZ-9988';
+  const envOpenAiFallback = 'sk-fallback-env-value-001122334455';
+
+  try {
+    // 1. Explicitly short OR whitespace-only KAIROS_MASTER_KEY MUST NOT downgrade to MCP_AUTH_TOKEN
+    for (const badMaster of ['short-key-16char', '   ']) {
+      const badRes = resolveRuntimeMasterKey({
+        KAIROS_MASTER_KEY: badMaster,
+        MCP_AUTH_TOKEN: strongMcp,
+      });
+      assert.equal(badRes.writable, false);
+      assert.equal(badRes.source, 'none');
+    }
+
+    const readOnlyStore = new RuntimeSettingsStore({
+      db,
+      baseEnv: {
+        KAIROS_MASTER_KEY: 'short-key-16char',
+        MCP_AUTH_TOKEN: strongMcp,
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      },
+      warnFn: (m) => warnings.push(m),
+    });
+    assert.equal(readOnlyStore.isWritable(), false);
+    assert.throws(
+      () => readOnlyStore.commitValidatedPatch(readOnlyStore.validatePatchInput({ CALENDAR_BACKEND: 'none' })),
+      RuntimeSettingsReadOnlyError
+    );
+
+    // 2. Cross-key AAD ciphertext swap & unencrypted secret row fail safely without crashing boot
+    const store = new RuntimeSettingsStore({
+      db,
+      baseEnv: {
+        KAIROS_MASTER_KEY: masterKey,
+        OPENAI_API_KEY: envOpenAiFallback,
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+        CALENDAR_BACKEND: 'none',
+        VAULT_DIR: root,
+        STATE_DB_PATH: ':memory:',
+      },
+      warnFn: (m) => warnings.push(m),
+    });
+    const imapCt = encryptRuntimeSecret(masterKey, 'IMAP_PASSWORD', imapSecret);
+    db.applyRuntimeSettingsBatch([
+      // Swapped ciphertext originally encrypted for IMAP_PASSWORD
+      { key: 'OPENAI_API_KEY', value: imapCt, isSecret: true },
+      // Unencrypted plaintext stored in a secret key
+      { key: 'CALDAV_PASSWORD', value: 'plaintext-tamper-pw', isSecret: true },
+    ]);
+
+    const loaded = store.loadOverrides();
+    assert.equal(loaded.overrides.OPENAI_API_KEY, undefined);
+    assert.equal(loaded.overrides.CALDAV_PASSWORD, undefined);
+    assert.deepEqual(loaded.corruptedKeys.sort(), ['CALDAV_PASSWORD', 'OPENAI_API_KEY']);
+    assert.equal(store.buildEffectiveEnv().OPENAI_API_KEY, envOpenAiFallback);
+    assert.equal(warnings.join('\n').includes(imapSecret), false);
+    assert.equal(warnings.join('\n').includes('plaintext-tamper-pw'), false);
+
+    // 3. Disallowed keys & control characters rejected
+    for (const badKey of [
+      'TELEGRAM_BOT_TOKEN',
+      'ALLOWED_TELEGRAM_USER_IDS',
+      'VAULT_DIR',
+      'STATE_DB_PATH',
+      'MCP_PORT',
+      'MCP_BIND_HOST',
+      'MCP_AUTH_TOKEN',
+      'KAIROS_MASTER_KEY',
+      '__proto__',
+      'constructor',
+    ]) {
+      assert.throws(
+        () => store.validatePatchInput({ [badKey]: 'evil' }),
+        /Disallowed or unknown/i,
+        `Expected ${badKey} to be rejected`
+      );
+    }
+    assert.throws(() => store.validatePatchInput({ LLM_CHAIN: 'ollama:x\nINJECT=1' }), /control/i);
+    assert.throws(() => store.validatePatchInput({ LLM_CHAIN: 'a'.repeat(9000) }), /length/i);
+
+    // 4. RuntimeSupervisor atomic rollback on invalid patches (active runtime untouched & errors scrubbed)
+    const supervisor = new RuntimeSupervisor({
+      db,
+      settingsStore: store,
+      llmFactory: () =>
+        new ScriptedFakeLlmClient([
+          {
+            text: 'ok',
+            functionCalls: [],
+            rawModelContent: { role: 'model', parts: [{ text: 'ok' }] },
+            modelUsed: 'fake-s9',
+          },
+        ]),
+      autoStartImap: false,
+      warnFn: (m) => warnings.push(m),
+    });
+    const initialModel = supervisor.getConfig().modelChainLabel;
+    const initialBackend = supervisor.calendarProxy.backend;
+
+    // Unknown calendar backend typo must reject BEFORE loadConfig (no unscrubbed console.warn)
+    const origWarn = console.warn;
+    const capturedWarns: string[] = [];
+    console.warn = (...args: any[]) => capturedWarns.push(args.map(String).join(' '));
+    try {
+      await assert.rejects(
+        () => supervisor.applySettingsPatch({ CALENDAR_BACKEND: 'caldv-secret-typo' }),
+        /Invalid CALENDAR_BACKEND/
+      );
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(capturedWarns.join('\n').includes('caldv-secret-typo'), false);
+
+    // Invalid IMAP_TLS and IMAP_POLL_INTERVAL_SECONDS rejected explicitly
+    await assert.rejects(
+      () => supervisor.applySettingsPatch({ IMAP_TLS: 'maybe' }),
+      /Invalid IMAP_TLS/
+    );
+    await assert.rejects(
+      () => supervisor.applySettingsPatch({ IMAP_POLL_INTERVAL_SECONDS: '5' }),
+      /Invalid IMAP_POLL_INTERVAL_SECONDS/
+    );
+
+    // Factory throw rolls back atomically leaving active runtime & DB untouched
+    const throwingSup = new RuntimeSupervisor({
+      db,
+      settingsStore: store,
+      llmFactory: (cfg) => {
+        if (cfg.modelChainLabel.includes('boom')) {
+          throw new Error('Factory exploded with sk-secret-boom-999');
+        }
+        return new ScriptedFakeLlmClient([
+          {
+            text: 'ok',
+            functionCalls: [],
+            rawModelContent: { role: 'model', parts: [{ text: 'ok' }] },
+            modelUsed: 'fake-ok',
+          },
+        ]);
+      },
+      autoStartImap: false,
+      warnFn: (m) => warnings.push(m),
+    });
+    try {
+      await assert.rejects(
+        () =>
+          throwingSup.applySettingsPatch({
+            LLM_CHAIN: 'ollama:boom-model@core',
+            OPENAI_API_KEY: 'sk-secret-boom-999',
+          }),
+        (err: any) => err.message.includes('[REDACTED]') && !err.message.includes('sk-secret-boom-999')
+      );
+      assert.equal(throwingSup.getConfig().modelChainLabel, initialModel);
+      assert.equal(db.getRuntimeSetting('LLM_CHAIN'), null);
+    } finally {
+      await throwingSup.stop();
+    }
+    // CalDAV missing password must reject
+    await assert.rejects(
+      () =>
+        supervisor.applySettingsPatch({
+          CALENDAR_BACKEND: 'caldav',
+          CALDAV_URL: 'https://caldav.example.com/dav/',
+          CALDAV_USERNAME: 'alice',
+          CALDAV_PASSWORD: '',
+        }),
+      /CALDAV_PASSWORD/
+    );
+    // Unrunnable LLM_CHAIN must reject
+    await assert.rejects(
+      () =>
+        supervisor.applySettingsPatch({
+          LLM_CHAIN: 'gemini-3.5-flash-lite',
+          GEMINI_API_KEY: '',
+        }),
+      /No runnable LLM|Missing runnable/
+    );
+    // Public plaintext IMAP must reject without leaking password
+    const leakedAttemptPw = 'super-leaked-attempt-password-777';
+    try {
+      await supervisor.applySettingsPatch({
+        IMAP_HOST: 'imap.example.com',
+        IMAP_USER: 'me@example.com',
+        IMAP_PASSWORD: leakedAttemptPw,
+        IMAP_TLS: 'false',
+      });
+      assert.fail('Expected plaintext public IMAP to be rejected');
+    } catch (err: any) {
+      assert.match(err.message, /Invalid IMAP configuration/);
+      assert.equal(err.message.includes(leakedAttemptPw), false);
+    }
+
+    // Active runtime remains 100% intact and DB was never mutated for failed patches
+    assert.equal(supervisor.getConfig().modelChainLabel, initialModel);
+    assert.equal(supervisor.calendarProxy.backend, initialBackend);
+    assert.equal(db.getRuntimeSetting('CALENDAR_BACKEND'), null);
+    assert.equal(db.getRuntimeSetting('IMAP_PASSWORD'), null);
+
+    // Duplicate valid ICS_URLS (https:// + webcal://) are deduplicated cleanly without false rejection
+    await supervisor.applySettingsPatch({
+      CALENDAR_BACKEND: 'ics',
+      ICS_URLS: 'https://cal.example.com/a.ics,webcal://cal.example.com/a.ics',
+    });
+    assert.equal(supervisor.calendarProxy.backend, 'ics');
+    assert.equal(supervisor.getConfig().icsUrls.length, 1);
+
+    await supervisor.stop();
+
+    // Post-stop patches must fail closed without mutating DB
+    await assert.rejects(
+      () => supervisor.applySettingsPatch({ CALENDAR_BACKEND: 'none' }),
+      /shutting down/i
+    );
+    assert.equal(db.getRuntimeSetting('CALENDAR_BACKEND')?.value, 'ics');
+  } finally {
+    db.close();
+    cleanup();
+  }
+});
+
+test('S9 Digital Twin: Telegram-less boot (/health + /mcp + headless briefing + pending_actions) and live zero-restart hot-reload of LLM, Calendar, and IMAP', async () => {
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  const mcpToken = 'mcp-s9-digital-twin-token-0123456789abcdef';
+  const fixedNow = new Date('2026-12-28T09:00:00Z');
+  let activeModelLabel = '';
+  let imapMessagesServed = 0;
+  let seenEmailDeclarationCount = -1;
+  const imapLifecycle: string[] = [];
+  let releaseFirstImapPoll!: () => void;
+  let firstImapPollStartedResolve!: () => void;
+  const firstImapPollStarted = new Promise<void>((r) => {
+    firstImapPollStartedResolve = r;
+  });
+  const firstImapPollGate = new Promise<void>((r) => {
+    releaseFirstImapPoll = r;
+  });
+
+  // Boot check: missing both Telegram and MCP (or 15-char token) fails closed
+  for (const shortTok of ['', '123456789012345']) {
+    const emptyConfig = loadConfig({
+      TELEGRAM_BOT_TOKEN: '',
+      MCP_AUTH_TOKEN: shortTok,
+      LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      VAULT_DIR: root,
+      STATE_DB_PATH: ':memory:',
+    });
+    assert.equal(validateBootConfig(emptyConfig).ok, false);
+  }
+
+  const app = createKairosApp({
+    db,
+    baseEnv: {
+      TELEGRAM_BOT_TOKEN: '',
+      ALLOWED_TELEGRAM_USER_IDS: '',
+      MCP_AUTH_TOKEN: mcpToken,
+      HEALTH_PORT: '0',
+      MCP_PORT: '0',
+      LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      CALENDAR_BACKEND: 'none',
+      VAULT_DIR: root,
+      STATE_DB_PATH: ':memory:',
+      TIMEZONE: 'Europe/Berlin',
+    },
+    autoStartImap: true,
+    nowFn: () => fixedNow,
+    llmFactory: (cfg) => {
+      activeModelLabel = cfg.modelChainLabel;
+      const briefingText = `Headless briefing from ${cfg.modelChainLabel}`;
+      const emailProposalJson = JSON.stringify({
+        title: 'Hot-reloaded Email Invoice',
+        summary: 'Invoice #42 due Friday',
+        inboxItems: ['Pay Invoice #42'],
+        reminders: [],
+      });
+      return {
+        generate: async (params) => {
+          const isDropzone = params.responseMimeType === 'application/json';
+          if (isDropzone) {
+            seenEmailDeclarationCount = (params.functionDeclarations ?? []).length;
+            return {
+              text: emailProposalJson,
+              functionCalls: [],
+              rawModelContent: { role: 'model', parts: [{ text: emailProposalJson }] },
+              modelUsed: cfg.modelChainLabel,
+            };
+          }
+          return {
+            text: briefingText,
+            functionCalls: [],
+            rawModelContent: { role: 'model', parts: [{ text: briefingText }] },
+            modelUsed: cfg.modelChainLabel,
+          };
+        },
+      };
+    },
+    calendarProviderFactory: (cfg) => {
+      if (cfg.calendarBackend === 'caldav') {
+        return {
+          backend: 'caldav',
+          enabled: true,
+          readOnly: false,
+          getStatus: async () => ({
+            backend: 'caldav',
+            status: 'ok',
+            detail: 'mock-caldav',
+            readOnly: false,
+          }),
+          formatStatusLine: () => '✅ connected (mock-caldav)',
+          listEvents: async () => '2026-12-28T14:00:00Z | Hot-reloaded Team Sync',
+          createEvent: async (input) => `Created: ${input.summary}`,
+          updateEvent: async (input) => `Updated: ${input.eventId}`,
+          deleteEvent: async (eventId) => `Deleted: ${eventId}`,
+        };
+      }
+      return new DisabledCalendarProvider();
+    },
+    imapClientFactory: (imapCfg) => {
+      const tag = imapCfg.host.includes('one') ? 'poller1' : 'poller2';
+      return {
+        openReadOnly: async () => {
+          imapLifecycle.push(`${tag}:open`);
+          if (tag === 'poller1') {
+            firstImapPollStartedResolve();
+            await firstImapPollGate;
+          }
+          return { uidValidity: '777', uidNext: tag === 'poller2' ? 2 : 1 };
+        },
+        searchUnseenSince: async (minUid) =>
+          tag === 'poller2' && minUid <= 1 && imapMessagesServed === 0 ? [1] : [],
+        fetchMessageMetas: async () => [
+          { uid: 1, size: 256, fromAddress: 'billing@vendor.example', subject: 'Invoice #42' },
+        ],
+        downloadRawMessage: async () => {
+          imapMessagesServed++;
+          return Buffer.from(
+            'From: billing@vendor.example\r\nSubject: Invoice #42\r\nContent-Type: text/plain\r\n\r\nInvoice #42 due Friday.',
+            'utf8'
+          );
+        },
+        close: async () => {
+          imapLifecycle.push(`${tag}:close`);
+        },
+      };
+    },
+  });
+
+  await app.start();
+  try {
+    const healthPort = app.getHealthPort();
+    const mcpPort = app.getMcpPort();
+    const mcpUrl = `http://127.0.0.1:${mcpPort}/mcp`;
+
+    // 1. /health returns 200 ok with Telegram disabled
+    const healthRes = await fetch(`http://127.0.0.1:${healthPort}/health`);
+    assert.equal(healthRes.status, 200);
+    assert.deepEqual(await healthRes.json(), { status: 'ok', db: 'ok', vault: 'ok' });
+    assert.equal(app.deliveryRouter.isChannelEnabled('telegram'), false);
+    assert.equal(app.deliveryRouter.hasEnabledPushChannel(), false);
+    assert.match(app.deliveryRouter.getChannelStatuses()[0].detail, /disabled/i);
+
+    // 2. MCP proposeUserFact works in headless mode under 'local' fallback chat ID
+    const propRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${mcpToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'proposeUserFact',
+          arguments: { fact: 'Prefers Friday weekly reviews.', section: 'Routines' },
+        },
+      }),
+    });
+    assert.equal(propRes.status, 200);
+    const propJson = (await propRes.json()) as any;
+    assert.match(JSON.stringify(propJson.result), /Awaiting user 1-tap confirmation/);
+    const localPending = db.listPendingActions(LOCAL_FALLBACK_CHAT_ID, 'user_profile');
+    assert.equal(localPending.length, 1);
+
+    // 3. MCP listCalendarEvents initially disabled
+    const calBeforeRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${mcpToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'listCalendarEvents', arguments: {} },
+      }),
+    });
+    const calBeforeJson = (await calBeforeRes.json()) as any;
+    assert.match(JSON.stringify(calBeforeJson.result), /Calendar disabled/i);
+    assert.equal(
+      app.supervisor.tools.getDeclarations().some((d) => d.name === 'createCalendarEvent'),
+      false
+    );
+
+    // 4. Headless briefing persists BOTH briefing_runs row AND readable text in KV
+    await app.runBriefingTick();
+    assert.ok(db.getLastBriefingRun());
+    assert.equal(db.getLastBriefingRun()?.status, 'sent');
+    const savedBriefingRaw = db.getKv(LAST_HEADLESS_BRIEFING_KV_KEY);
+    assert.ok(savedBriefingRaw);
+    const savedBriefing = JSON.parse(savedBriefingRaw) as { text: string; modelUsed: string };
+    assert.match(savedBriefing.text, /Headless briefing from ollama:qwen2\.5:3b/);
+
+    // 5. Enable poller1 first, hold its poll in flight, then hot-reload to poller2 + CalDAV + new LLM
+    await app.supervisor.applySettingsPatch({
+      IMAP_HOST: 'imap.one.example',
+      IMAP_USER: 'me@example.com',
+      IMAP_PASSWORD: 'test-imap-password-1111',
+      IMAP_TLS: 'true',
+      IMAP_POLL_INTERVAL_SECONDS: '300',
+    });
+    await firstImapPollStarted;
+
+    const reloadPromise = app.supervisor.applySettingsPatch({
+      LLM_CHAIN: 'ollama:mistral-nemo:latest@core',
+      CALENDAR_BACKEND: 'caldav',
+      CALDAV_URL: 'http://127.0.0.1:5232/dav/',
+      CALDAV_USERNAME: 'alice',
+      CALDAV_PASSWORD: 'test-caldav-password',
+      IMAP_HOST: 'imap.two.example',
+      IMAP_USER: 'me@example.com',
+      IMAP_PASSWORD: 'test-imap-password-2222',
+      IMAP_TLS: 'true',
+      IMAP_POLL_INTERVAL_SECONDS: '300',
+    });
+    // Allow reload to hit poller1.stopAndDrain(), then release poller1
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(imapLifecycle.includes('poller2:open'), false);
+    releaseFirstImapPoll();
+    const snap = await reloadPromise;
+
+    assert.equal(snap.settings.CALENDAR_BACKEND.value, 'caldav');
+    assert.equal(snap.settings.IMAP_PASSWORD.isSecret, true);
+    assert.equal('value' in snap.settings.IMAP_PASSWORD, false);
+    assert.match(activeModelLabel, /mistral-nemo/);
+
+    // Verify briefing tick now uses the hot-reloaded LLM
+    await app.runBriefingTick();
+    assert.match(JSON.parse(db.getKv(LAST_HEADLESS_BRIEFING_KV_KEY)!).text, /mistral-nemo/);
+
+    // Supervisor tools immediately include calendar write tools, while MCP remains read-only
+    assert.equal(
+      app.supervisor.tools.getDeclarations().some((d) => d.name === 'createCalendarEvent'),
+      true
+    );
+
+    const calAfterRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${mcpToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'listCalendarEvents', arguments: {} },
+      }),
+    });
+    const calAfterJson = (await calAfterRes.json()) as any;
+    assert.match(JSON.stringify(calAfterJson.result), /Hot-reloaded Team Sync/);
+
+    // Wait briefly for initial async poll triggered by hot-reloaded IMAP poller2
+    for (let i = 0; i < 40; i++) {
+      if (db.listPendingActions(LOCAL_FALLBACK_CHAT_ID, 'dropzone').length > 0) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const emailCards = db.listPendingActions(LOCAL_FALLBACK_CHAT_ID, 'dropzone');
+    assert.equal(emailCards.length, 1);
+    assert.equal(emailCards[0].source_kind, 'email');
+    assert.equal(emailCards[0].model_used, 'ollama:mistral-nemo:latest (core)');
+    assert.equal(seenEmailDeclarationCount, 0);
+    const parsedCard = JSON.parse(emailCards[0].payload_json) as {
+      title: string;
+      inboxItems: string[];
+      _fallbackNotice?: string;
+    };
+    assert.equal(parsedCard.title, 'Hot-reloaded Email Invoice');
+    assert.deepEqual(parsedCard.inboxItems, ['Pay Invoice #42']);
+    assert.equal(parsedCard._fallbackNotice, undefined);
+
+    // Confirm poller1 closed strictly before poller2 opened
+    const p1CloseIdx = imapLifecycle.indexOf('poller1:close');
+    const p2OpenIdx = imapLifecycle.indexOf('poller2:open');
+    assert.ok(p1CloseIdx >= 0 && p2OpenIdx > p1CloseIdx, `Bad poller order: ${imapLifecycle}`);
+
+    // Hot-reloading CALENDAR_BACKEND back to 'none' removes write tools from supervisor.tools
+    await app.supervisor.applySettingsPatch({ CALENDAR_BACKEND: 'none' });
+    assert.equal(
+      app.supervisor.tools.getDeclarations().some((d) => d.name === 'createCalendarEvent'),
+      false
+    );
+
+    // MCP tools/list must still NOT expose createCalendarEvent / deleteCalendarEvent
+    const listRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${mcpToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/list' }),
+    });
+    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    assert.equal(
+      listJson.result.tools.some((t) => t.name === 'createCalendarEvent'),
+      false
+    );
+  } finally {
+    await app.stop('SIGTERM');
+    db.close();
+    cleanup();
   }
 });

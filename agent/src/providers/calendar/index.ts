@@ -134,19 +134,19 @@ export class GoogleCalendarProvider implements CalendarProvider {
   }
 
   async listEvents(opts?: ListCalendarOptions | number): Promise<string> {
-    return listCalendarEvents(opts);
+    return listCalendarEvents(opts, this.env);
   }
 
   async createEvent(input: CalendarEventInput): Promise<string> {
-    return createCalendarEvent(input);
+    return createCalendarEvent(input, this.env);
   }
 
   async updateEvent(input: UpdateCalendarEventInput): Promise<string> {
-    return updateCalendarEvent(input);
+    return updateCalendarEvent(input, this.env);
   }
 
   async deleteEvent(eventId: string): Promise<string> {
-    return deleteCalendarEvent(eventId);
+    return deleteCalendarEvent(eventId, this.env);
   }
 }
 

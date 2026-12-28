@@ -16,7 +16,8 @@ import {
 } from './dropzone';
 import type { LlmClient } from './llm';
 import { scrubLlmSecrets } from './llm';
-import type { CalendarProvider } from './providers/calendar';
+import { scrubImapSecrets } from './imap';
+import { redactUrlSecretsInText, type CalendarProvider } from './providers/calendar';
 import { runAgentTurn, type CalendarModeHint } from './runtime';
 import { isAuthorizedTelegramUser } from './security';
 import { formatLocalDateTime, type ToolRegistry } from './tools';
@@ -53,9 +54,12 @@ export interface CreateKairosBotDeps {
   tools: ToolRegistry;
   calendarProvider: CalendarProvider;
   modelChainLabel: string;
+  getModelChainLabel?: () => string;
   mcpStatusLabel?: string;
   getImapStatusLabel?: () => string;
+  getChannelsStatusLabel?: () => string;
   scrubSecrets?: Array<string | undefined>;
+  getScrubSecrets?: () => Array<string | undefined>;
   startedAtMs?: number;
   nowFn?: () => Date;
   callApiOverride?: TelegramCallApiFn;
@@ -535,11 +539,14 @@ async function defaultDownloadTelegramFile(
 
 export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
   const token = deps.botToken || '000000000:TEST_OFFLINE_TOKEN';
-  const scrubError = (raw: string) =>
-    scrubLlmSecrets(scrubBotToken(raw, token), deps.scrubSecrets);
+  const scrubError = (raw: string) => {
+    const secrets = deps.getScrubSecrets ? deps.getScrubSecrets() : deps.scrubSecrets;
+    return redactUrlSecretsInText(
+      scrubImapSecrets(scrubLlmSecrets(scrubBotToken(raw, token), secrets), secrets)
+    );
+  };
   const startedAtMs = deps.startedAtMs ?? Date.now();
   const nowFn = deps.nowFn ?? (() => new Date());
-  const calendarMode = getCalendarModeHint(deps.calendarProvider);
 
   let bot: Telegraf;
   if (deps.callApiOverride) {
@@ -795,10 +802,11 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
       [
         '🛠 Kairos Status',
         `• Uptime: ${uptimeHours}h`,
-        `• Models: ${deps.modelChainLabel}`,
+        `• Models: ${deps.getModelChainLabel ? deps.getModelChainLabel() : deps.modelChainLabel}`,
         `• Calendar (${calStatus.backend}): ${deps.calendarProvider.formatStatusLine(calStatus)}`,
         ...(deps.mcpStatusLabel ? [`• MCP server: ${deps.mcpStatusLabel}`] : []),
         ...(deps.getImapStatusLabel ? [`• Email dropbox (IMAP): ${deps.getImapStatusLabel()}`] : []),
+        ...(deps.getChannelsStatusLabel ? [`• Channels: ${deps.getChannelsStatusLabel()}`] : []),
         `• Open Inbox items: ${openInboxCount}`,
         `• Pending reminders: ${pendingReminders}`,
         `• Pending briefing agenda: ${pendingAgenda}`,
@@ -1176,7 +1184,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
           db: deps.db,
           llm: deps.llm,
           tools: deps.tools,
-          calendarMode,
+          calendarMode: getCalendarModeHint(deps.calendarProvider),
           now: nowFn(),
         },
         chatId,

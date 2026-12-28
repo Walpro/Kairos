@@ -10,7 +10,10 @@
 - **Source layout (`agent/src/`):**
   - `config.ts` — Environment configuration, defaults, `parseCalendarBackend`, and `LLM_CHAIN` resolution.
   - `security.ts` — Telegram sender allowlist, `safeVaultPath`, SSRF URL validation, `safeFetchWebpage`.
-  - `db.ts` — `KairosDb` (`node:sqlite` `DatabaseSync`) for reminders, briefing agenda, briefing runs, `action_ledger`, `pending_actions` (atomic 1-tap confirmations), capped chat history, dogfood telemetry, and KV state.
+  - `db.ts` — `KairosDb` (`node:sqlite` `DatabaseSync`) for reminders, briefing agenda, briefing runs, `action_ledger`, `pending_actions` (atomic 1-tap confirmations), encrypted `runtime_settings`, capped chat history, dogfood telemetry, and KV state.
+  - `runtimeSettings.ts` — HKDF-SHA256 + AES-256-GCM encrypted-at-rest `RuntimeSettingsStore` (strict key whitelist, per-key AAD, write-only redaction, read-only fail-closed when master key missing/short).
+  - `delivery.ts` — Channel-agnostic `DeliveryRouter` with optional Telegram adapter and headless briefing/pull fallback.
+  - `runtimeSupervisor.ts` — `RuntimeSupervisor` (serialized atomic in-memory hot-reload of `llm`, `calendarProvider`, `tools`, and `imapPoller` with stop/drain guarantees) and `createKairosApp` bootstrap factory.
   - `llm.ts` — Multi-model `LLM_CHAIN` router (`createMultiModelLlmClient`), `OpenAiCompatibleLlmClient` (OpenAI/Ollama), canonical `chat_turns` translator (`translateContentsToOpenAiMessages` stripping `thought`/`thoughtSignature`), `core`/`full` tool profiles, secret scrubbing (`scrubLlmSecrets`), legacy `ResilientLlmClient`/`createGeminiLlmClient`, and `ScriptedFakeLlmClient`.
   - `evalModel.ts` — Non-destructive `npm run eval:model` readiness suite running 5 golden checks in `os.tmpdir()` + `:memory:` SQLite.
   - `setup.ts` — Interactive & `--non-interactive` 5-minute onboarding CLI (`npm run setup` / `scripts/setup.sh`) writing atomic `0600` `.env`, auto-generating `RESTIC_PASSWORD` & optional `MCP_AUTH_TOKEN`, seeding `vault/` from `vault.example/` without overwriting personal files.

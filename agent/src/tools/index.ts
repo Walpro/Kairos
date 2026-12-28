@@ -35,6 +35,22 @@ export class ToolRegistry {
     }
   }
 
+  replaceAll(tools: KairosTool[]): void {
+    const next = new Map<string, KairosTool>();
+    for (const tool of tools) {
+      const name = tool.declaration.name;
+      if (!name) throw new Error('Tool declaration must have a name');
+      if (next.has(name)) {
+        throw new Error(`Duplicate tool registration: ${name}`);
+      }
+      next.set(name, tool);
+    }
+    this.tools.clear();
+    for (const [k, v] of next) {
+      this.tools.set(k, v);
+    }
+  }
+
   getDeclarations(): FunctionDeclaration[] {
     return Array.from(this.tools.values()).map((t) => t.declaration);
   }

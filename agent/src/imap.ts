@@ -940,6 +940,7 @@ export interface ImapDropzonePollerDeps {
   onCardReady?: (row: PendingActionRow, fallbackNotice?: string) => Promise<void>;
   clientFactory?: (config: ImapConfig) => ImapMailboxClient;
   warnFn?: (msg: string) => void;
+  resolveTargetChatId?: () => string | null;
 }
 
 export class ImapDropzonePoller {
@@ -952,9 +953,11 @@ export class ImapDropzonePoller {
   private readonly onCardReady?: (row: PendingActionRow, fallbackNotice?: string) => Promise<void>;
   private readonly clientFactory: (config: ImapConfig) => ImapMailboxClient;
   private readonly warnFn: (msg: string) => void;
+  private readonly resolveTargetChatId: () => string | null;
   private readonly secrets: Array<string | undefined>;
 
   private timer: NodeJS.Timeout | null = null;
+  private stopped = false;
   private inFlight: Promise<{ processed: number; skipped: number; retriedDeliveries: number }> | null =
     null;
   private status: ImapPollerStatus;
@@ -969,6 +972,7 @@ export class ImapDropzonePoller {
     this.onCardReady = deps.onCardReady;
     this.clientFactory = deps.clientFactory ?? createImapFlowClient;
     this.warnFn = deps.warnFn ?? ((msg) => console.warn(msg));
+    this.resolveTargetChatId = deps.resolveTargetChatId ?? (() => this.db.getPrimaryChatId());
     this.secrets = [deps.config.password];
 
     const saved = this.loadWatermark();
@@ -1012,6 +1016,7 @@ export class ImapDropzonePoller {
 
   start(): void {
     if (!this.config.enabled || this.timer) return;
+    this.stopped = false;
     const intervalMs = this.config.pollIntervalSeconds * 1000;
     this.timer = setInterval(() => {
       this.pollOnce().catch((err) => {
@@ -1028,9 +1033,17 @@ export class ImapDropzonePoller {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+  }
+
+  async stopAndDrain(): Promise<void> {
+    this.stop();
+    if (this.inFlight) {
+      await this.inFlight.catch(() => {});
     }
   }
 
@@ -1062,7 +1075,7 @@ export class ImapDropzonePoller {
   }
 
   async pollOnce(): Promise<{ processed: number; skipped: number; retriedDeliveries: number }> {
-    if (!this.config.enabled) {
+    if (!this.config.enabled || this.stopped) {
       return { processed: 0, skipped: 0, retriedDeliveries: 0 };
     }
     if (this.inFlight) {
@@ -1080,7 +1093,7 @@ export class ImapDropzonePoller {
     retriedDeliveries: number;
   }> {
     const now = this.nowFn();
-    const primaryChatId = this.db.getPrimaryChatId();
+    const primaryChatId = this.resolveTargetChatId();
     if (!primaryChatId) {
       // Do NOT advance watermark before an authorized primary chat exists to receive cards
       return { processed: 0, skipped: 0, retriedDeliveries: 0 };

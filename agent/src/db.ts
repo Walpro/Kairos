@@ -70,6 +70,13 @@ export interface DropzoneTelemetry {
   confirmRatePct: number | null;
 }
 
+export interface RuntimeSettingRow {
+  key: string;
+  value: string;
+  is_secret: number;
+  updated_at: number;
+}
+
 function formatYmdInTimezone(date: Date, timezone: string): string {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: timezone,
@@ -177,6 +184,13 @@ export class KairosDb {
         resolved_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_pending_actions_chat_status ON pending_actions (chat_id, status, id);
+
+      CREATE TABLE IF NOT EXISTS runtime_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        is_secret INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -890,5 +904,52 @@ export class KairosDb {
       pending,
       confirmRatePct: decided > 0 ? Math.round((confirmed / decided) * 100) : null,
     };
+  }
+
+  listRuntimeSettings(): RuntimeSettingRow[] {
+    return this.db
+      .prepare('SELECT key, value, is_secret, updated_at FROM runtime_settings ORDER BY key ASC')
+      .all() as unknown as RuntimeSettingRow[];
+  }
+
+  getRuntimeSetting(key: string): RuntimeSettingRow | null {
+    const row = this.db
+      .prepare('SELECT key, value, is_secret, updated_at FROM runtime_settings WHERE key = ?')
+      .get(key) as unknown as RuntimeSettingRow | undefined;
+    return row ?? null;
+  }
+
+  applyRuntimeSettingsBatch(
+    upserts: Array<{ key: string; value: string; isSecret: boolean }>,
+    deleteKeys: string[] = [],
+    nowMs: number = Date.now()
+  ): void {
+    const ts = Math.round(nowMs);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const delStmt = this.db.prepare('DELETE FROM runtime_settings WHERE key = ?');
+      for (const key of deleteKeys) {
+        delStmt.run(key);
+      }
+      const upsertStmt = this.db.prepare(
+        `INSERT INTO runtime_settings (key, value, is_secret, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           is_secret = excluded.is_secret,
+           updated_at = excluded.updated_at`
+      );
+      for (const item of upserts) {
+        upsertStmt.run(item.key, item.value, item.isSecret ? 1 : 0, ts);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure if transaction was already aborted
+      }
+      throw err;
+    }
   }
 }

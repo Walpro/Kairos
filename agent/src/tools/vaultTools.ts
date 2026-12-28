@@ -269,6 +269,7 @@ function findMatchingTaskIndices(lines: string[], matchText: string, openOnly: b
 
 export interface CreateVaultToolsOptions {
   db?: KairosDb;
+  getFallbackApprovalChatId?: () => string | null;
 }
 
 export function createVaultTools(
@@ -624,7 +625,9 @@ export function createVaultTools(
           return { result: 'Error: Valid fact text is required.' };
         }
         const approvalChatId =
-          ctx.chatId && ctx.chatId !== 'mcp' ? ctx.chatId : db.getPrimaryChatId() || '';
+          (ctx.chatId && ctx.chatId !== 'mcp' ? ctx.chatId : db.getPrimaryChatId()) ||
+          opts.getFallbackApprovalChatId?.() ||
+          '';
         if (!approvalChatId) {
           return {
             result:

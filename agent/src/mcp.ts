@@ -112,6 +112,8 @@ export interface KairosMcpDeps {
   calendarProvider: CalendarProvider;
   nowFn?: () => Date;
   onUserProfileProposalCreated?: (row: PendingActionRow) => Promise<void>;
+  resolveDefaultChatId?: () => string;
+  getFallbackApprovalChatId?: () => string | null;
 }
 
 export function createMcpToolRegistry(deps: Omit<KairosMcpDeps, 'authToken' | 'nowFn'>): ToolRegistry {
@@ -121,6 +123,7 @@ export function createMcpToolRegistry(deps: Omit<KairosMcpDeps, 'authToken' | 'n
   registry.registerAll(
     createVaultTools(deps.vaultDir, {
       db: deps.db,
+      getFallbackApprovalChatId: deps.getFallbackApprovalChatId,
     })
   );
 
@@ -130,7 +133,7 @@ export function createMcpToolRegistry(deps: Omit<KairosMcpDeps, 'authToken' | 'n
     return {
       ...tool,
       execute: async (args: Record<string, any>, ctx: any) => {
-        if (!ctx.chatId || ctx.chatId === 'mcp') {
+        if (!ctx.chatId || ctx.chatId === 'mcp' || !deps.db.getPrimaryChatId()) {
           return {
             result:
               'Error: No primary Telegram chat registered yet. Send /start to Kairos on Telegram first so reminders have a target chat.',
@@ -443,7 +446,9 @@ export function createKairosMcpServer(deps: KairosMcpDeps): http.Server {
           params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
             ? (params.arguments as Record<string, any>)
             : {};
-        const targetChatId = deps.db.getPrimaryChatId() || 'mcp';
+        const targetChatId = deps.resolveDefaultChatId
+          ? deps.resolveDefaultChatId()
+          : deps.db.getPrimaryChatId() || 'mcp';
         const execResult = await registry.execute(toolName, toolArgs, {
           chatId: targetChatId,
           timezone: deps.timezone,

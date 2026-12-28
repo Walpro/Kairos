@@ -127,11 +127,11 @@ export function extractOAuthCode(rawInput: string): string {
   return trimmed;
 }
 
-function getOAuth2Client() {
-  const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
-  const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
-  const GOOGLE_REFRESH_TOKEN = process.env.GOOGLE_REFRESH_TOKEN;
-  const REDIRECT_URI = process.env.GOOGLE_REDIRECT_URI || DEFAULT_GOOGLE_REDIRECT_URI;
+function getOAuth2Client(env: NodeJS.ProcessEnv = process.env) {
+  const GOOGLE_CLIENT_ID = env.GOOGLE_CLIENT_ID;
+  const GOOGLE_CLIENT_SECRET = env.GOOGLE_CLIENT_SECRET;
+  const GOOGLE_REFRESH_TOKEN = env.GOOGLE_REFRESH_TOKEN;
+  const REDIRECT_URI = env.GOOGLE_REDIRECT_URI || DEFAULT_GOOGLE_REDIRECT_URI;
 
   if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET || !GOOGLE_REFRESH_TOKEN) {
     return null;
@@ -191,11 +191,14 @@ export function formatCalendarAuthStatus(check: CalendarAuthCheckResult): string
   return `❌ error (${check.detail})`;
 }
 
-export async function listCalendarEvents(opts: ListCalendarOptions | number = {}): Promise<string> {
+export async function listCalendarEvents(
+  opts: ListCalendarOptions | number = {},
+  env: NodeJS.ProcessEnv = process.env
+): Promise<string> {
   const normalized: ListCalendarOptions =
     typeof opts === 'number' ? { maxResults: opts } : opts;
 
-  const oauth2Client = getOAuth2Client();
+  const oauth2Client = getOAuth2Client(env);
   if (!oauth2Client) {
     return 'Error: Google OAuth credentials are not fully configured in .env. Please ask the user to provide GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REFRESH_TOKEN.';
   }
@@ -234,8 +237,11 @@ export async function listCalendarEvents(opts: ListCalendarOptions | number = {}
   }
 }
 
-export async function createCalendarEvent(input: CalendarEventInput): Promise<string> {
-  const oauth2Client = getOAuth2Client();
+export async function createCalendarEvent(
+  input: CalendarEventInput,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<string> {
+  const oauth2Client = getOAuth2Client(env);
   if (!oauth2Client) {
     return 'Error: Google OAuth credentials are not fully configured in .env.';
   }
@@ -255,8 +261,11 @@ export async function createCalendarEvent(input: CalendarEventInput): Promise<st
   }
 }
 
-export async function updateCalendarEvent(input: UpdateCalendarEventInput): Promise<string> {
-  const oauth2Client = getOAuth2Client();
+export async function updateCalendarEvent(
+  input: UpdateCalendarEventInput,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<string> {
+  const oauth2Client = getOAuth2Client(env);
   if (!oauth2Client) {
     return 'Error: Google OAuth credentials are not fully configured in .env.';
   }
@@ -324,8 +333,11 @@ export async function updateCalendarEvent(input: UpdateCalendarEventInput): Prom
   }
 }
 
-export async function deleteCalendarEvent(eventId: string): Promise<string> {
-  const oauth2Client = getOAuth2Client();
+export async function deleteCalendarEvent(
+  eventId: string,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<string> {
+  const oauth2Client = getOAuth2Client(env);
   if (!oauth2Client) {
     return 'Error: Google OAuth credentials are not fully configured in .env.';
   }
