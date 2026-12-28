@@ -45,9 +45,10 @@ export interface BriefingDeps {
 
 function readRegularFileNoFollow(filePath: string, maxBytes: number = 64_000): { ok: true; text: string } | { ok: false; code: string } {
   const noFollowFlag = (fs.constants as any).O_NOFOLLOW ?? 0;
+  const nonBlockFlag = (fs.constants as any).O_NONBLOCK ?? 0;
   let fd: number;
   try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollowFlag);
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollowFlag | nonBlockFlag);
   } catch (err: any) {
     return { ok: false, code: String(err?.code || 'ERR') };
   }

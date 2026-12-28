@@ -76,8 +76,16 @@ export interface LlmClient {
 export function scrubLlmSecrets(raw: string, secrets: Array<string | undefined> = []): string {
   let out = String(raw || '');
   for (const secret of secrets) {
-    if (typeof secret === 'string' && secret.trim().length >= 6) {
-      out = out.split(secret.trim()).join('[REDACTED]');
+    if (typeof secret !== 'string') continue;
+    const trimmed = secret.trim();
+    if (trimmed.length < 6) continue;
+    out = out.split(secret).join('[REDACTED]');
+    if (trimmed !== secret) {
+      out = out.split(trimmed).join('[REDACTED]');
+    }
+    const encoded = encodeURIComponent(trimmed);
+    if (encoded && encoded !== trimmed) {
+      out = out.split(encoded).join('[REDACTED]');
     }
   }
   out = out
@@ -85,6 +93,23 @@ export function scrubLlmSecrets(raw: string, secrets: Array<string | undefined> 
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, 'sk-[REDACTED]')
     .replace(/\bAIza[0-9A-Za-z_-]{10,}/g, 'AIza[REDACTED]');
   return out;
+}
+
+export function extractGeminiResponseText(
+  response: { candidates?: Array<{ content?: { parts?: Array<any> } }>; text?: string },
+  hasFunctionCalls: boolean = false
+): string {
+  const parts = response?.candidates?.[0]?.content?.parts;
+  if (Array.isArray(parts)) {
+    return parts
+      .filter((p) => p && typeof p.text === 'string' && !p.thought)
+      .map((p) => p.text)
+      .join('');
+  }
+  if (!hasFunctionCalls && typeof response?.text === 'string') {
+    return response.text;
+  }
+  return '';
 }
 
 export function formatChainEntryId(provider: LlmProviderKind, model: string): string {
@@ -800,7 +825,7 @@ export function createGeminiLlmClient(options: {
         }))
         .filter((fc) => fc.name.length > 0);
 
-      const text = typeof response.text === 'string' ? response.text : '';
+      const text = extractGeminiResponseText(response, functionCalls.length > 0);
 
       // Preserve candidate.content verbatim so any Gemini 3.x thoughtSignature fields remain intact
       const rawModelContent: Content = response.candidates?.[0]?.content ?? {
@@ -870,7 +895,7 @@ export function createMultiModelLlmClient(options: MultiModelLlmClientOptions): 
         }))
         .filter((fc) => fc.name.length > 0);
 
-      const text = typeof response.text === 'string' ? response.text : '';
+      const text = extractGeminiResponseText(response, functionCalls.length > 0);
       const rawModelContent: Content = response.candidates?.[0]?.content ?? {
         role: 'model',
         parts: text ? [{ text }] : [],

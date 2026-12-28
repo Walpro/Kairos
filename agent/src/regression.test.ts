@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as dotenv from 'dotenv';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
@@ -21,6 +22,7 @@ import {
   buildDropzoneCallbackData,
   commitDropzoneDecision,
   extractDropzoneProposal,
+  formatDropzoneProposalCard,
   formatDropzoneTelemetryLine,
   parseDropzoneCallbackData,
   resolveDropzoneMimeType,
@@ -55,6 +57,7 @@ import {
   ResilientLlmClient,
   ScriptedFakeLlmClient,
   createMultiModelLlmClient,
+  extractGeminiResponseText,
   filterFunctionDeclarationsForProfile,
   filterRunnableLlmChain,
   formatLlmChainLabel,
@@ -7005,6 +7008,125 @@ test('Telegram formatting: markdownToTelegramHtml converts Markdown safely and f
     assert.match(String(dzSend.payload.text), /<b>Quarterly Tax Reminder<\/b>/);
     assert.match(String(dzSend.payload.text), /<i>Fallback extraction used<\/i>/);
   } finally {
+    db.close();
+    fs.rmSync(tmpVault, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// H4 Hardening Pass — Gemini Text Extraction, FIFO Safety & Uniform Scrubbing
+// ---------------------------------------------------------------------------
+
+test('H4 Hardening: extractGeminiResponseText, URL-encoded scrubLlmSecrets, Dropzone title fallback, uniform bot scrub, and FIFO guard', async () => {
+  // 1. extractGeminiResponseText avoids .text getter when candidates.parts exist and skips thought parts
+  let textGetterCalls = 0;
+  const fakeRespWithTool = {
+    candidates: [
+      {
+        content: {
+          parts: [
+            { thought: true, text: 'internal reasoning' },
+            { text: 'Working on it. ' },
+            { functionCall: { name: 'removeInboxItem', args: { matchText: 'old' } } },
+            { text: 'Done!' },
+          ],
+        },
+      },
+    ],
+    get text(): string {
+      textGetterCalls++;
+      throw new Error('Should not access .text getter when parts exist');
+    },
+  };
+  assert.equal(extractGeminiResponseText(fakeRespWithTool, true), 'Working on it. Done!');
+  assert.equal(textGetterCalls, 0);
+  assert.equal(extractGeminiResponseText({ text: 'plain fallback' }, false), 'plain fallback');
+  assert.equal(extractGeminiResponseText({ text: 'ignored on tool call' }, true), '');
+
+  // 2. scrubLlmSecrets redacts raw, trimmed, and URL-encoded forms of configured secrets
+  const rawSecret = 'p@ss:word/123';
+  const encSecret = encodeURIComponent(rawSecret);
+  const scrubbed = scrubLlmSecrets(`err raw=${rawSecret} enc=${encSecret} Bearer my-tok-999`, [
+    `  ${rawSecret}  `,
+  ]);
+  assert.equal(scrubbed.includes(rawSecret), false);
+  assert.equal(scrubbed.includes(encSecret), false);
+  assert.equal(scrubbed.includes('my-tok-999'), false);
+
+  // 3. formatDropzoneProposalCard falls back to 'Untitled' for asterisk-only titles
+  const starCard = formatDropzoneProposalCard(
+    12,
+    'text',
+    {
+      title: '***',
+      summary: 'Test summary',
+      inboxItems: ['Check item'],
+      reminders: [],
+      briefingItems: [],
+    },
+    'Europe/Berlin'
+  );
+  assert.match(starCard, /\*\*Untitled\*\*/);
+  assert.equal(starCard.includes('*****'), false);
+  assert.match(markdownToTelegramHtml(starCard), /<b>Untitled<\/b>/);
+
+  // 4. bot.ts Dropzone extraction failure log scrubs configured scrubSecrets & Bearer tokens
+  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-h4-'));
+  const db = new KairosDb(':memory:');
+  const ownerId = 818181;
+  const customDzSecret = 'dropzone-secret-val-h4';
+  const logged: string[] = [];
+  const origErr = console.error;
+  console.error = (...args: any[]) => logged.push(args.map(String).join(' '));
+  try {
+    const { bot } = createKairosBot({
+      botToken: '999999:H4_BOT_TOKEN_XYZ',
+      allowedTelegramUserIds: new Set([ownerId]),
+      vaultDir: tmpVault,
+      timezone: 'Europe/Berlin',
+      db,
+      scrubSecrets: [customDzSecret],
+      llm: new ScriptedFakeLlmClient(() => {
+        throw new Error(`extract failed with ${customDzSecret} Bearer dz-bearer-secret`);
+      }),
+      tools: createTestRegistry(tmpVault, db),
+      calendarProvider: new DisabledCalendarProvider(),
+      modelChainLabel: 'fake',
+      callApiOverride: async () => ({ message_id: 1 }),
+    });
+    await bot.handleUpdate({
+      update_id: 1,
+      message: {
+        message_id: 1,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: ownerId, type: 'private' as const },
+        from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+        forward_date: Math.floor(Date.now() / 1000) - 60,
+        text: 'Forwarded invoice text for testing',
+      },
+    } as any);
+    const joinedLog = logged.join('\n');
+    assert.match(joinedLog, /\[Dropzone\] Extraction failed/);
+    assert.equal(joinedLog.includes(customDzSecret), false);
+    assert.equal(joinedLog.includes('dz-bearer-secret'), false);
+
+    // 5. readBackupStatus returns error immediately (< 500ms) on a FIFO (O_NONBLOCK | O_NOFOLLOW)
+    const statusPath = path.join(tmpVault, '.backup_status.json');
+    let fifoCreated = false;
+    try {
+      execFileSync('mkfifo', [statusPath], { stdio: 'ignore' });
+      fifoCreated = true;
+    } catch {
+      // Fallback to directory when mkfifo is unavailable
+      fs.mkdirSync(statusPath);
+    }
+    const startMs = Date.now();
+    const res = readBackupStatus(tmpVault, new Date('2026-12-26T10:00:00Z'));
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(res.status, 'error');
+    assert.ok(elapsedMs < 500, `Expected non-blocking failure, took ${elapsedMs}ms (fifo=${fifoCreated})`);
+  } finally {
+    console.error = origErr;
     db.close();
     fs.rmSync(tmpVault, { recursive: true, force: true });
   }

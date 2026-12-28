@@ -681,7 +681,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     } catch (err: any) {
       console.error(
         `[Dropzone] Extraction failed (${input.sourceKind}):`,
-        scrubBotToken(err?.message || String(err), token)
+        scrubError(err?.message || String(err))
       );
       const fallbackText = (input.text || '').trim();
       if (!fallbackText) {
@@ -889,7 +889,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     } catch (err: any) {
       console.error(
         `[USER.md] Commit error for pending #${pendingId}:`,
-        scrubBotToken(err?.message || String(err), token)
+        scrubError(err?.message || String(err))
       );
       await ctx.answerCbQuery('Save failed — nothing was changed.').catch(() => {});
       return;
@@ -902,7 +902,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
 
     const toast = decision === 'save' ? 'Saved to USER.md!' : 'Discarded.';
     await ctx.answerCbQuery(toast).catch((err) => {
-      console.warn('[USER.md] answerCbQuery warning:', scrubBotToken(err?.message || String(err), token));
+      console.warn('[USER.md] answerCbQuery warning:', scrubError(err?.message || String(err)));
     });
     await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
     try {
@@ -910,7 +910,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     } catch (err: any) {
       console.error(
         `[USER.md] Failed sending commit reply for pending #${pendingId}:`,
-        scrubBotToken(err?.message || String(err), token)
+        scrubError(err?.message || String(err))
       );
     }
   });
@@ -943,7 +943,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     } catch (err: any) {
       console.error(
         `[Dropzone] Commit error for pending #${pendingId}:`,
-        scrubBotToken(err?.message || String(err), token)
+        scrubError(err?.message || String(err))
       );
       await ctx.answerCbQuery('Save failed — nothing was changed.').catch(() => {});
       return;
@@ -961,7 +961,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
           ? 'Saved to Inbox!'
           : 'Discarded.';
     await ctx.answerCbQuery(toast).catch((err) => {
-      console.warn('[Dropzone] answerCbQuery warning:', scrubBotToken(err?.message || String(err), token));
+      console.warn('[Dropzone] answerCbQuery warning:', scrubError(err?.message || String(err)));
     });
     await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
     try {
@@ -969,7 +969,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     } catch (err: any) {
       console.error(
         `[Dropzone] Failed sending commit reply for pending #${pendingId}:`,
-        scrubBotToken(err?.message || String(err), token)
+        scrubError(err?.message || String(err))
       );
     }
   });
@@ -1021,7 +1021,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     } catch (err: any) {
       console.error(
         '[Dropzone] Document download error:',
-        scrubBotToken(err?.message || String(err), token)
+        scrubError(err?.message || String(err))
       );
       await ctx.reply('Failed to download attachment. No actions were taken.');
     }
@@ -1061,7 +1061,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     } catch (err: any) {
       console.error(
         '[Dropzone] Photo download error:',
-        scrubBotToken(err?.message || String(err), token)
+        scrubError(err?.message || String(err))
       );
       await ctx.reply('Failed to download photo. No actions were taken.');
     }
@@ -1099,7 +1099,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     } catch (err: any) {
       console.error(
         '[Dropzone] Voice download error:',
-        scrubBotToken(err?.message || String(err), token)
+        scrubError(err?.message || String(err))
       );
       await ctx.reply('Failed to download voice note. No actions were taken.');
     }
@@ -1139,7 +1139,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     } catch (err: any) {
       console.error(
         '[Dropzone] Audio download error:',
-        scrubBotToken(err?.message || String(err), token)
+        scrubError(err?.message || String(err))
       );
       await ctx.reply('Failed to download audio file. No actions were taken.');
     }
@@ -1189,7 +1189,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
         await deliverUserProfileProposalToChat(row).catch((err) => {
           console.error(
             `[USER.md] Failed delivering proposal #${row.id}:`,
-            scrubBotToken(err?.message || String(err), token)
+            scrubError(err?.message || String(err))
           );
         });
       }

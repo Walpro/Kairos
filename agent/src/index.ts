@@ -23,6 +23,8 @@ const runtimeSecrets: Array<string | undefined> = [
   config.caldav.password,
   config.mcpAuthToken,
   config.braveSearchApiKey,
+  process.env.GOOGLE_CLIENT_SECRET,
+  process.env.GOOGLE_REFRESH_TOKEN,
 ];
 const scrubRuntimeError = (err: unknown): string =>
   scrubLlmSecrets(scrubBotToken((err as any)?.message || String(err), config.telegramBotToken), runtimeSecrets);
@@ -135,20 +137,49 @@ const {
 deliverUserProfileProposalFn = deliverUserProfileProposalToChat;
 deliverDropzoneProposalFn = deliverDropzoneProposalToChat;
 
+let shuttingDown = false;
+let serversClosed = false;
+let inFlightCronOps = 0;
+let dbClosed = false;
+let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+const closeDbOnce = () => {
+  if (dbClosed) return;
+  dbClosed = true;
+  if (fallbackTimer) {
+    clearTimeout(fallbackTimer);
+    fallbackTimer = null;
+  }
+  try {
+    db.close();
+  } catch {
+    // Ignore close errors during shutdown
+  }
+};
+const maybeCloseDbAfterDrain = () => {
+  if (shuttingDown && serversClosed && inFlightCronOps === 0) {
+    closeDbOnce();
+  }
+};
+
 // Morning Briefing Cron (07:00 local time)
 const briefingTask = cron.schedule(
   '0 7 * * *',
   async () => {
-    console.log('Triggering 07:00 Morning Briefing...');
-    const chatId = db.getPrimaryChatId();
-    if (!chatId) {
-      console.log('No authorized primary chat ID recorded yet, skipping briefing.');
-      return;
-    }
+    if (shuttingDown) return;
+    inFlightCronOps++;
     try {
+      console.log('Triggering 07:00 Morning Briefing...');
+      const chatId = db.getPrimaryChatId();
+      if (!chatId) {
+        console.log('No authorized primary chat ID recorded yet, skipping briefing.');
+        return;
+      }
       await deliverMorningBriefingToChat(chatId);
     } catch (err) {
       console.error('Morning Briefing Cron Error:', scrubRuntimeError(err));
+    } finally {
+      inFlightCronOps--;
+      maybeCloseDbAfterDrain();
     }
   },
   { timezone: config.timezone }
@@ -156,6 +187,8 @@ const briefingTask = cron.schedule(
 
 // Reminder Cron (every minute — marks sent ONLY after Telegram delivery succeeds)
 const reminderTask = cron.schedule('* * * * *', async () => {
+  if (shuttingDown) return;
+  inFlightCronOps++;
   try {
     const due = db.getDueReminders(Date.now());
     for (const reminder of due) {
@@ -171,6 +204,9 @@ const reminderTask = cron.schedule('* * * * *', async () => {
     }
   } catch (err) {
     console.error('Reminder Cron Error:', scrubRuntimeError(err));
+  } finally {
+    inFlightCronOps--;
+    maybeCloseDbAfterDrain();
   }
 });
 
@@ -233,23 +269,6 @@ console.log(
   `Kairos v2 agent running (models=${config.modelChainLabel}, calendar=${calendarProvider.backend}, imap=${config.imap.enabled ? 'on' : 'off'}, mcp=${mcpEnabled ? 'on' : 'off'}, tz=${config.timezone}).`
 );
 
-let shuttingDown = false;
-let dbClosed = false;
-let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
-const closeDbOnce = () => {
-  if (dbClosed) return;
-  dbClosed = true;
-  if (fallbackTimer) {
-    clearTimeout(fallbackTimer);
-    fallbackTimer = null;
-  }
-  try {
-    db.close();
-  } catch {
-    // Ignore close errors during shutdown
-  }
-};
-
 const shutdown = (signal: string) => {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -267,7 +286,8 @@ const shutdown = (signal: string) => {
   const onServerClosed = () => {
     remainingServers--;
     if (remainingServers <= 0) {
-      closeDbOnce();
+      serversClosed = true;
+      maybeCloseDbAfterDrain();
     }
   };
   fallbackTimer = setTimeout(closeDbOnce, 1500);
