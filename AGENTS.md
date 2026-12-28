@@ -1,8 +1,8 @@
 # AGENTS.md — Kairos Contributor & Coding-Agent Rules
 
 ## Where to Start
-- Read [docs/PLAN.md](file:///home/ubuntu/projects/kairos/docs/PLAN.md) for the Lean PRD (v5 vendor-agnostic continuity layer), live operational state (`CALENDAR_BACKEND=none`, local Restic backups), and Agile vertical slices **`S0`–`S8`**.
-- Follow [.agents/skills/ship-slice/SKILL.md](file:///home/ubuntu/projects/kairos/.agents/skills/ship-slice/SKILL.md) when executing any slice (`S2`–`S8`).
+- Read [docs/PLAN.md](file:///home/ubuntu/projects/kairos/docs/PLAN.md) for the Lean PRD (v6 consumer-centric multi-surface continuity layer), live operational state (`CALENDAR_BACKEND=none`, local Restic backups), and Agile vertical slices **`S0`–`S13`** (`S0`–`S8` shipped; `S9`–`S13` consumer & multi-surface wave).
+- Follow [.agents/skills/ship-slice/SKILL.md](file:///home/ubuntu/projects/kairos/.agents/skills/ship-slice/SKILL.md) when executing any slice (`S2`–`S13`).
 - **Single-codebase rule:** Evolve `/home/ubuntu/projects/kairos` as the Core Engine. Keep personal data strictly in git-ignored `./vault`, `.env`, and the `kairos_state` Docker volume. Any future commercial hosting/billing control plane belongs in a separate private `kairos-cloud` repo.
 
 ## Architecture Overview

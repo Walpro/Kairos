@@ -2,7 +2,7 @@
 name: ship-slice
 description: >-
   Standard 5-stage engineering pipeline for delivering a Kairos vertical slice
-  (S1-S8): spec & threat check, modular build with 3-tier tests, deterministic
+  (S1-S13): spec & threat check, modular build with 3-tier tests, deterministic
   hermetic verify.sh gate, parallel read-only Security & QA adversarial review,
   and safe live deploy + atomic commit.
 ---
