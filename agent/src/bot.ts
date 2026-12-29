@@ -64,6 +64,7 @@ export interface CreateKairosBotDeps {
   nowFn?: () => Date;
   callApiOverride?: TelegramCallApiFn;
   downloadFileOverride?: TelegramFileDownloader;
+  onPendingActionResolved?: (row: PendingActionRow) => Promise<void>;
 }
 
 export interface KairosBotHandle {
@@ -71,6 +72,7 @@ export interface KairosBotHandle {
   deliverMorningBriefingToChat: (targetChatId: string) => Promise<void>;
   deliverUserProfileProposalToChat: (row: PendingActionRow) => Promise<void>;
   deliverDropzoneProposalToChat: (row: PendingActionRow, fallbackNotice?: string) => Promise<void>;
+  syncResolvedPendingActionOnTelegram: (row: PendingActionRow) => Promise<void>;
 }
 
 function getSafeReopenLang(lang: string, safeMax: number): string {
@@ -655,6 +657,32 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     }
   }
 
+  async function syncResolvedPendingActionOnTelegram(row: PendingActionRow): Promise<void> {
+    if (!row.telegram_message_id || row.telegram_message_id <= 0) return;
+    if (!row.chat_id || row.chat_id === 'local' || row.chat_id === 'mcp') return;
+    try {
+      await bot.telegram.editMessageReplyMarkup(
+        row.chat_id,
+        row.telegram_message_id,
+        undefined,
+        { inline_keyboard: [] }
+      );
+    } catch (err: any) {
+      const msg = String(err?.description || err?.message || err);
+      if (
+        /message is not modified|message to edit not found|message can't be edited|chat not found/i.test(
+          msg
+        )
+      ) {
+        return;
+      }
+      console.warn(
+        `[Sync] Failed clearing Telegram buttons for pending #${row.id}:`,
+        scrubError(msg)
+      );
+    }
+  }
+
   const downloadFile: TelegramFileDownloader =
     deps.downloadFileOverride ??
     ((fileId) => defaultDownloadTelegramFile(bot, token, fileId, MAX_DROPZONE_FILE_BYTES));
@@ -913,6 +941,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
       console.warn('[USER.md] answerCbQuery warning:', scrubError(err?.message || String(err)));
     });
     await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
+    await deps.onPendingActionResolved?.(res.row)?.catch(() => {});
     try {
       await sendLongReply(ctx, res.replyText);
     } catch (err: any) {
@@ -972,6 +1001,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
       console.warn('[Dropzone] answerCbQuery warning:', scrubError(err?.message || String(err)));
     });
     await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
+    await deps.onPendingActionResolved?.(res.row)?.catch(() => {});
     try {
       await sendLongReply(ctx, res.replyText);
     } catch (err: any) {
@@ -1218,5 +1248,6 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     deliverMorningBriefingToChat,
     deliverUserProfileProposalToChat,
     deliverDropzoneProposalToChat,
+    syncResolvedPendingActionOnTelegram,
   };
 }

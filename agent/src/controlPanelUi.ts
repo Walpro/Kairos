@@ -3,9 +3,15 @@ export const CONTROL_PANEL_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kairos Control Panel</title>
+  <meta name="theme-color" content="#0f5fdc">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Kairos Companion &amp; Control Panel</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/ui/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/ui/icon-192.png">
   <link rel="stylesheet" href="/ui/styles.css">
   <script src="/ui/app.js" defer></script>
+  <script type="module" src="/ui/pwa.js"></script>
 </head>
 <body>
   <main class="shell">
@@ -13,8 +19,8 @@ export const CONTROL_PANEL_HTML = `<!doctype html>
       <div class="brand">
         <span class="brand-mark">K</span>
         <div>
-          <h1>Kairos Control Panel</h1>
-          <p class="subtitle">Connect, test, and hot-swap AI models, calendar, email, and Desktop MCP — zero restarts.</p>
+          <h1>Kairos Companion</h1>
+          <p class="subtitle">Chat, 1-tap Dropzone, Morning Briefing, Trust Timeline, and zero-restart Control Panel.</p>
         </div>
       </div>
       <div id="topbar-actions" class="topbar-actions hidden">
@@ -40,6 +46,125 @@ export const CONTROL_PANEL_HTML = `<!doctype html>
     </section>
 
     <section id="app-section" class="hidden">
+      <nav id="pwa-tabbar" class="tabbar" role="tablist" aria-label="Kairos sections">
+        <button type="button" class="tab-btn tab-active" role="tab" data-tab="chat" aria-selected="true">Chat</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="dropzone" aria-selected="false">Dropzone <span id="pending-count-badge" class="pill hidden">0</span></button>
+        <button type="button" class="tab-btn" role="tab" data-tab="briefing" aria-selected="false">Briefing</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="timeline" aria-selected="false">Trust Timeline</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="settings" aria-selected="false">Settings</button>
+      </nav>
+
+      <div id="tab-panel-chat">
+        <section class="card">
+          <div class="card-head">
+            <h2>Web Chat</h2>
+            <button id="chat-reset-btn" type="button" class="btn btn-secondary btn-xs">Clear History</button>
+          </div>
+          <div id="chat-banner" class="banner hidden"></div>
+          <div id="chat-messages" class="chat-messages"></div>
+          <form id="chat-form" class="inline-form">
+            <input id="chat-input" type="text" placeholder="Ask Kairos, capture an Inbox item, schedule a reminder, or propose a USER.md fact..." autocomplete="off">
+            <button id="chat-send-btn" type="submit" class="btn btn-primary">Send</button>
+          </form>
+        </section>
+      </div>
+
+      <div id="tab-panel-dropzone" class="hidden">
+        <section class="card">
+          <div class="card-head">
+            <h2>Universal Dropzone</h2>
+            <span class="pill pill-safe">Zero Tools</span>
+          </div>
+          <p class="muted">Drop a PDF, image, audio note, TXT/MD file, or paste forwarded text. Kairos extracts a pure JSON proposal with zero tools — nothing mutates your vault until you tap approve.</p>
+          <div id="dropzone-banner" class="banner hidden"></div>
+          <form id="dropzone-form" class="stack">
+            <div id="dropzone-drop-area" class="drop-area">
+              <p class="small">Drag &amp; drop a supported file here, or choose a file below (max 15 MiB).</p>
+              <div class="inline-actions">
+                <input id="dropzone-file-input" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,.heic,.heif,.ogg,.oga,.mp3,.m4a,.wav,.webm,.aac,.txt,.md,application/pdf,image/*,audio/*,text/plain,text/markdown">
+                <span id="dropzone-file-label" class="muted small">No file selected</span>
+              </div>
+            </div>
+            <label for="dropzone-text-input" class="small">Shared Text / Note / Forwarded Email</label>
+            <textarea id="dropzone-text-input" rows="4" placeholder="Paste an email, invoice text, URL reference, or quick note..."></textarea>
+            <div class="inline-actions">
+              <button id="dropzone-submit-btn" type="submit" class="btn btn-primary">Extract Proposal</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Pending Approvals</h2>
+            <span class="pill">Atomic 1-Tap</span>
+          </div>
+          <div id="pending-list" class="stack"></div>
+        </section>
+
+        <section class="card">
+          <h2>Recently Resolved</h2>
+          <div id="resolved-list" class="stack"></div>
+        </section>
+
+        <section class="card">
+          <h2>Apple Shortcuts / Share-Sheet API</h2>
+          <p class="muted small">Send text, JSON, multipart files, or raw file bodies to <code>POST /api/dropzone</code> with <code>Authorization: Bearer &lt;MCP_AUTH_TOKEN&gt;</code>.</p>
+          <pre id="shortcut-curl-box" class="code-box"></pre>
+        </section>
+      </div>
+
+      <div id="tab-panel-briefing" class="hidden">
+        <section class="card">
+          <div class="card-head">
+            <h2>Morning Briefing</h2>
+            <div class="inline-actions">
+              <button id="briefing-run-btn" type="button" class="btn btn-primary btn-xs">Generate Briefing Now</button>
+              <button id="briefing-up-btn" type="button" class="btn btn-secondary btn-xs" disabled>Useful</button>
+              <button id="briefing-down-btn" type="button" class="btn btn-secondary btn-xs" disabled>Needs work</button>
+            </div>
+          </div>
+          <div id="briefing-banner" class="banner hidden"></div>
+          <p id="briefing-meta-line" class="muted small"></p>
+          <div id="briefing-content" class="stack"></div>
+        </section>
+        <section class="card">
+          <h2>Upcoming Briefing Agenda</h2>
+          <div id="briefing-agenda-list" class="status-list"></div>
+        </section>
+      </div>
+
+      <div id="tab-panel-timeline" class="hidden">
+        <section class="card">
+          <div class="card-head">
+            <h2>Trust Timeline (Verified Actions)</h2>
+            <select id="ledger-surface-filter" aria-label="Filter by surface">
+              <option value="all">All surfaces</option>
+              <option value="pwa">pwa</option>
+              <option value="telegram">telegram</option>
+              <option value="confirm_card">confirm_card</option>
+              <option value="mcp">mcp</option>
+              <option value="cron">cron</option>
+            </select>
+          </div>
+          <div id="timeline-banner" class="banner hidden"></div>
+          <div id="timeline-telemetry" class="overview-grid"></div>
+          <div class="divider"></div>
+          <div id="ledger-list" class="stack"></div>
+        </section>
+
+        <div class="grid-two">
+          <section class="card">
+            <h2>Open Inbox Items</h2>
+            <div id="timeline-inbox-list" class="status-list"></div>
+          </section>
+          <section class="card">
+            <h2>Pending Reminders</h2>
+            <div id="timeline-reminders-list" class="status-list"></div>
+          </section>
+        </div>
+      </div>
+
+      <div id="tab-panel-settings" class="hidden">
       <div id="readonly-banner" class="banner banner-warn hidden"></div>
       <div id="corrupted-banner" class="banner banner-warn hidden"></div>
       <div id="global-banner" class="banner hidden"></div>
@@ -235,6 +360,7 @@ export const CONTROL_PANEL_HTML = `<!doctype html>
           <div id="backup-card" class="backup-box"></div>
         </section>
       </div>
+      </div>
     </section>
   </main>
 </body>
@@ -367,7 +493,7 @@ body {
 .grid-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 @media (max-width: 600px) { .grid-fields { grid-template-columns: 1fr; } }
 .checkbox-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; }
-input[type="text"], input[type="password"], select {
+input[type="text"], input[type="password"], select, textarea {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--border);
@@ -375,8 +501,99 @@ input[type="text"], input[type="password"], select {
   background: var(--surface-alt);
   color: var(--text);
   font-size: 13px;
+  font-family: inherit;
 }
-input:focus, select:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+.tabbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.tab-btn {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 7px 14px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tab-btn:hover { border-color: var(--primary); }
+.tab-active {
+  background: var(--primary);
+  color: #fff;
+  border-color: var(--primary);
+}
+.chat-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 460px;
+  overflow-y: auto;
+  padding: 8px 0;
+  margin-bottom: 8px;
+}
+.chat-bubble {
+  border-radius: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  max-width: 92%;
+}
+.chat-user { align-self: flex-end; border-color: var(--primary); }
+.chat-model { align-self: flex-start; }
+.chat-role {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin-bottom: 4px;
+  font-weight: 700;
+}
+.chat-text { white-space: pre-wrap; font-size: 13px; word-break: break-word; }
+.receipt-box {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+.receipt-title { font-size: 11px; font-weight: 700; color: var(--ok-fg); margin-bottom: 2px; }
+.receipt-item { font-size: 12px; color: var(--ok-fg); }
+.drop-area {
+  border: 2px dashed var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  background: var(--surface-alt);
+}
+.drop-area.drag-over { border-color: var(--primary); }
+.pending-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--surface-alt);
+}
+.pending-resolved { opacity: 0.8; }
+.card-pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  margin: 8px 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+}
+.ledger-row {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 10px;
+  background: var(--surface-alt);
+}
 .secret-input-row { display: flex; gap: 6px; align-items: center; }
 .secret-input-row input { flex: 1; }
 .preset-row, .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
@@ -950,9 +1167,19 @@ export const CONTROL_PANEL_JS = `(function () {
     renderMcpSnippet();
   }
 
+  function notifyAuthState(authenticated) {
+    var detail = {
+      authenticated: Boolean(authenticated),
+      csrfToken: authenticated ? csrfToken : ''
+    };
+    window.__KAIROS_AUTH__ = detail;
+    window.dispatchEvent(new CustomEvent('kairos:auth', { detail: detail }));
+  }
+
   function loadState() {
     return apiFetch('/api/control/state').then(function (res) {
       if (res.status === 401) {
+        notifyAuthState(false);
         showView('login');
         return;
       }
@@ -1041,6 +1268,7 @@ export const CONTROL_PANEL_JS = `(function () {
       }
       csrfToken = res.data.csrfToken || '';
       setBanner('login-banner', '', '');
+      notifyAuthState(true);
       loadState();
     });
   });
@@ -1051,12 +1279,14 @@ export const CONTROL_PANEL_JS = `(function () {
       secretActions = {};
       byId('mcp-local-token').value = '';
       byId('mcp-snippet-box').textContent = '';
+      notifyAuthState(false);
       showView('login');
     });
   });
 
   byId('refresh-btn').addEventListener('click', function () {
     setBanner('global-banner', '', '');
+    window.dispatchEvent(new CustomEvent('kairos:refresh'));
     loadState();
   });
 
@@ -1218,22 +1448,36 @@ export const CONTROL_PANEL_JS = `(function () {
     document.body.removeChild(ta);
   }
 
+  window.addEventListener('kairos:unauthorized', function () {
+    csrfToken = '';
+    secretActions = {};
+    byId('mcp-local-token').value = '';
+    byId('mcp-snippet-box').textContent = '';
+    notifyAuthState(false);
+    showView('login');
+  });
+
   apiFetch('/api/control/session').then(function (res) {
     if (!res.ok || !res.data) {
+      notifyAuthState(false);
       showView('disabled');
       return;
     }
     if (!res.data.panelEnabled) {
+      notifyAuthState(false);
       showView('disabled');
       return;
     }
     if (res.data.authenticated) {
       csrfToken = res.data.csrfToken || '';
+      notifyAuthState(true);
       loadState();
       return;
     }
+    notifyAuthState(false);
     showView('login');
   }).catch(function () {
+    notifyAuthState(false);
     showView('disabled');
   });
 })();

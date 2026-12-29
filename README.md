@@ -74,8 +74,8 @@ docker compose up -d kairos-agent
 ```
 Open your Telegram bot, send `/start`, then send `/status` to verify model chain, calendar backend, IMAP dropbox, MCP server, backup scope, and dogfood telemetry.
 
-### 4. Open the Control Panel (optional zero-restart connection wizard)
-When `MCP_AUTH_TOKEN` (16+ chars; 32+ chars enables writable encrypted runtime settings) is configured, open `http://127.0.0.1:8787` (or `http://<your-tailscale-ip>:8787`) in your browser to connect, test, benchmark, and hot-swap AI models, CalDAV/`.ics`/Google calendars, read-only IMAP dropboxes, and copy your Desktop `/mcp` config without editing `.env` or restarting Docker.
+### 4. Open the Control Panel & Installable PWA Companion
+When `MCP_AUTH_TOKEN` (16+ chars; 32+ chars enables writable encrypted runtime settings) is configured, open `http://127.0.0.1:8787` (or `http://<your-tailscale-ip>:8787`) in your browser to use the **installable PWA Companion** (**Chat**, **Dropzone & 1-Tap Approvals**, **Morning Briefing**, and **Trust Timeline**) alongside the **Settings** connection wizard — connect, test, benchmark, and hot-swap AI models, CalDAV/`.ics`/Google calendars, read-only IMAP dropboxes, and copy your Desktop `/mcp` config without editing `.env` or restarting Docker. Telegram is completely optional: Kairos operates standalone through the PWA, Apple Shortcuts, and `/mcp`.
 
 ---
 
@@ -85,10 +85,10 @@ When `MCP_AUTH_TOKEN` (16+ chars; 32+ chars enables writable encrypted runtime s
    - Unites calendar events, scheduled briefing agenda items, due reminders, open `Inbox.md` items, `09-Goals/Goals.md`, `USER.md`, and honest backup status (`local-only` vs `offsite`).
    - If every configured LLM is down, Kairos still delivers a deterministic fallback briefing.
 
-2. **<10-Second 1-Tap Dropzone (Telegram + Forward-to-Kairos Email)**
-   - Send or forward any **PDF, photo, voice note, audio clip, text note, or forwarded email** to Kairos.
+2. **<10-Second 1-Tap Dropzone (PWA / Share Sheet + Telegram + Forward-to-Kairos Email)**
+   - Send or forward any **PDF, photo, voice note, audio clip, text note, or forwarded email** via the **installable PWA**, **Apple Shortcuts / iOS & Android Share Sheet** (`POST /api/dropzone` with `Authorization: Bearer <MCP_AUTH_TOKEN>`, multipart, JSON+base64, or raw file body), **Telegram**, or **read-only IMAP**.
    - Untrusted content is parsed with **`functionDeclarations: []` (zero tools)** into a JSON proposal card stored in SQLite `pending_actions`.
-   - Tap `[✅ Save All]`, `[📥 Inbox Only]`, or `[🗑 Ignore]` — atomic commits survive restarts and reject double-taps.
+   - Tap `[✅ Save All]`, `[📥 Inbox Only]`, or `[🗑 Ignore]` on *any* surface — atomic commits survive restarts, reject double-taps across surfaces, and clear sibling Telegram buttons best-effort.
    - Enable optional read-only `IMAP` polling (`IMAP_HOST`, `IMAP_USER`, `IMAP_PASSWORD`) to process forwarded emails with a persistent `UID`/`UIDVALIDITY` watermark and **zero SMTP send capability**.
 
 3. **Cross-AI Desktop Continuity (`/mcp`)**

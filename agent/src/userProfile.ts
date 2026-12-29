@@ -1,5 +1,5 @@
 import * as fs from 'fs';
-import type { KairosDb } from './db';
+import type { KairosDb, PendingActionRow } from './db';
 import { stripSpoofedReceipts } from './runtime';
 import { safeVaultPath } from './security';
 
@@ -174,12 +174,13 @@ export function insertFactIntoUserMarkdown(
 
 export type CommitUserProfileResult =
   | { outcome: 'not_found'; message: string }
-  | { outcome: 'already_resolved'; message: string }
+  | { outcome: 'already_resolved'; message: string; row: PendingActionRow }
   | {
       outcome: 'resolved';
       decision: UserProfileDecision;
       replyText: string;
       receipts: string[];
+      row: PendingActionRow;
     };
 
 export function commitUserProfileDecision(
@@ -257,7 +258,7 @@ export function commitUserProfileDecision(
     return { outcome: 'not_found', message: 'Profile proposal not found.' };
   }
   if (txResult.outcome === 'already_resolved') {
-    return { outcome: 'already_resolved', message: 'Already processed.' };
+    return { outcome: 'already_resolved', message: 'Already processed.', row: txResult.row };
   }
 
   if (input.decision === 'ignore') {
@@ -266,6 +267,7 @@ export function commitUserProfileDecision(
       decision: 'ignore',
       receipts: [],
       replyText: `Discarded USER.md proposal #${input.pendingId}.`,
+      row: txResult.row,
     };
   }
 
@@ -276,6 +278,7 @@ export function commitUserProfileDecision(
       decision: 'save',
       receipts: [],
       replyText: `Fact was already present in USER.md: "${proposal?.fact || ''}".`,
+      row: txResult.row,
     };
   }
 
@@ -284,5 +287,6 @@ export function commitUserProfileDecision(
     decision: 'save',
     receipts: [receipt],
     replyText: `Saved to USER.md.\n\n──────────────\n✅ Verified Actions:\n• ${receipt}`,
+    row: txResult.row,
   };
 }

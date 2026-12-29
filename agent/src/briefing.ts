@@ -5,10 +5,13 @@ import { listCalendarEvents } from './google';
 import type { CalendarProvider } from './providers/calendar';
 import type { LlmClient } from './llm';
 import { scrubLlmSecrets } from './llm';
+import { stripSpoofedReceipts } from './runtime';
 import { safeVaultPath } from './security';
 import { formatLocalDateTime, formatLocalYmd } from './tools';
 import { readOpenInboxItems } from './tools/vaultTools';
 import { readUserProfileMarkdown } from './userProfile';
+
+export const LAST_HEADLESS_BRIEFING_KV_KEY = 'last_headless_briefing_v1';
 
 export interface BackupStatus {
   status: string;
@@ -292,7 +295,8 @@ export interface BriefingResult {
 }
 
 export async function runMorningBriefing(deps: BriefingDeps): Promise<BriefingResult> {
-  const ctx = await gatherBriefingContext(deps);
+  const now = deps.now ?? new Date();
+  const ctx = await gatherBriefingContext({ ...deps, now });
 
   const systemInstruction = `You are Kairos, a crisp, sharp personal chief of staff delivering the user's Morning Briefing on Telegram.
 Synthesize the pre-gathered data below into a brief, scannable message (under 350 words).
@@ -348,7 +352,7 @@ Rules:
       contents: [{ role: 'user', parts: [{ text: dataPayload }] }],
     });
     if (res.text && res.text.trim().length > 0) {
-      text = res.text.trim();
+      text = stripSpoofedReceipts(res.text.trim());
       modelUsed = res.modelUsed;
     } else {
       throw new Error('LLM returned empty briefing text');
@@ -371,7 +375,20 @@ Rules:
     modelUsed,
     fallbackUsed,
     error: errorMsg,
+    createdAtMs: now.getTime(),
   });
+
+  deps.db.setKv(
+    LAST_HEADLESS_BRIEFING_KV_KEY,
+    JSON.stringify({
+      runId,
+      runDate: ctx.todayYmd,
+      text,
+      modelUsed,
+      fallbackUsed,
+      createdAtMs: now.getTime(),
+    })
+  );
 
   if (ctx.agendaItems.length > 0) {
     deps.db.markBriefingAgendaDelivered(ctx.agendaItems.map((a) => a.id));

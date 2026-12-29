@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { Part } from '@google/genai';
-import type { DropzoneTelemetry, KairosDb, PendingActionResolution } from './db';
+import type { DropzoneTelemetry, KairosDb, PendingActionResolution, PendingActionRow } from './db';
 import { isValidYmd } from './google';
 import type { LlmClient } from './llm';
 import { buildUpcomingDatesCheatSheet, stripSpoofedReceipts } from './runtime';
@@ -107,7 +107,9 @@ export function resolveDropzoneMimeType(
   if (mime && MIME_MAP[mime]) {
     return MIME_MAP[mime];
   }
-  if (fileName) {
+  const canFallbackToExt =
+    !mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream';
+  if (canFallbackToExt && fileName) {
     const ext = path.extname(fileName.trim()).toLowerCase();
     if (ext && EXT_MAP[ext]) {
       return EXT_MAP[ext];
@@ -561,13 +563,20 @@ export interface CommitDropzoneDeps {
 export interface CommitDropzoneInput {
   pendingId: number;
   chatId: string;
+  reminderChatId?: string;
   decision: DropzoneDecision;
 }
 
 export type CommitDropzoneResult =
   | { outcome: 'not_found'; message: string }
-  | { outcome: 'already_resolved'; message: string }
-  | { outcome: 'resolved'; decision: DropzoneDecision; replyText: string; receipts: string[] };
+  | { outcome: 'already_resolved'; message: string; row: PendingActionRow }
+  | {
+      outcome: 'resolved';
+      decision: DropzoneDecision;
+      replyText: string;
+      receipts: string[];
+      row: PendingActionRow;
+    };
 
 export function commitDropzoneDecision(
   deps: CommitDropzoneDeps,
@@ -691,7 +700,11 @@ export function commitDropzoneDecision(
             const parsedMs = Date.parse(rem.triggerAtIso);
             if (!Number.isFinite(parsedMs)) continue;
             const targetMs = Math.max(parsedMs, now.getTime() + 60_000);
-            const created = deps.db.addReminder(input.chatId, rem.message, targetMs);
+            const created = deps.db.addReminder(
+              input.reminderChatId || input.chatId,
+              rem.message,
+              targetMs
+            );
             const formatted = formatLocalDateTime(new Date(created.target_time), deps.timezone);
             entries.push({
               toolName: 'dropzoneReminder',
@@ -738,7 +751,7 @@ export function commitDropzoneDecision(
     return { outcome: 'not_found', message: 'Pending card not found.' };
   }
   if (txResult.outcome === 'already_resolved') {
-    return { outcome: 'already_resolved', message: 'Already processed.' };
+    return { outcome: 'already_resolved', message: 'Already processed.', row: txResult.row };
   }
 
   if (input.decision === 'ignore') {
@@ -747,6 +760,7 @@ export function commitDropzoneDecision(
       decision: 'ignore',
       receipts: [],
       replyText: `Discarded proposal #${input.pendingId}. No changes were saved.`,
+      row: txResult.row,
     };
   }
 
@@ -766,5 +780,6 @@ export function commitDropzoneDecision(
     decision: input.decision,
     receipts: uniqueReceipts,
     replyText: `${header}${footer}`,
+    row: txResult.row,
   };
 }

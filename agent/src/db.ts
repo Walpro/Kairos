@@ -34,7 +34,15 @@ export interface BriefingRunRow {
   created_at: number;
 }
 
-export type ActionSurface = 'telegram' | 'confirm_card' | 'mcp' | 'cron';
+export type ActionSurface = 'telegram' | 'pwa' | 'confirm_card' | 'mcp' | 'cron';
+
+export interface VisibleChatMessage {
+  id: number;
+  role: 'user' | 'model';
+  text: string;
+  receipts: string[];
+  createdAt: number;
+}
 
 export interface ActionLedgerRow {
   id: number;
@@ -225,7 +233,32 @@ export class KairosDb {
   }
 
   setPrimaryChatId(chatId: string): void {
-    this.setKv('primary_chat_id', String(chatId).trim());
+    const cleanId = String(chatId).trim();
+    if (!cleanId) return;
+    const prev = this.getPrimaryChatId();
+    this.setKv('primary_chat_id', cleanId);
+    // Seamlessly carry over standalone PWA ('local') history and pending reminders on first Telegram link
+    if (!prev && cleanId !== 'local' && cleanId !== 'mcp') {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db
+          .prepare(`UPDATE chat_turns SET chat_id = ? WHERE chat_id = 'local'`)
+          .run(cleanId);
+        this.db
+          .prepare(
+            `UPDATE reminders SET chat_id = ? WHERE chat_id = 'local' AND status = 'pending'`
+          )
+          .run(cleanId);
+        this.db.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // Ignore rollback failure
+        }
+        throw err;
+      }
+    }
   }
 
   seedPrimaryChatIdFromVault(vaultDir: string, allowedUserIds: Set<number>): string | null {
@@ -356,6 +389,128 @@ export class KairosDb {
   clearChatHistory(chatId: string): number {
     const res = this.db.prepare('DELETE FROM chat_turns WHERE chat_id = ?').run(chatId);
     return Number(res.changes);
+  }
+
+  listVisibleChatMessages(chatId: string, limit: number = 40): VisibleChatMessage[] {
+    const finiteLimit = Number.isFinite(limit) ? limit : 40;
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(finiteLimit)));
+    const rawFetchLimit = Math.min(500, Math.max(60, safeLimit * 12));
+    const rows = this.db
+      .prepare(
+        `SELECT id, chat_id, role, parts_json, created_at
+         FROM chat_turns
+         WHERE chat_id = ?
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(chatId, rawFetchLimit) as unknown as ChatTurnRow[];
+
+    rows.reverse();
+
+    const parsedRows: Array<{
+      id: number;
+      role: 'user' | 'model';
+      text: string;
+      hasFunctionCall: boolean;
+      createdAt: number;
+    }> = [];
+    const modelTimestamps = new Set<number>();
+
+    for (const row of rows) {
+      if (row.role !== 'user' && row.role !== 'model') continue;
+      let parts: unknown;
+      try {
+        parts = JSON.parse(row.parts_json);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(parts)) continue;
+      if (
+        row.role === 'user' &&
+        parts.some((p) => p && typeof p === 'object' && 'functionResponse' in p)
+      ) {
+        continue;
+      }
+      const hasFunctionCall =
+        row.role === 'model' &&
+        parts.some((p) => p && typeof p === 'object' && 'functionCall' in p);
+      const textChunks: string[] = [];
+      for (const p of parts) {
+        if (!p || typeof p !== 'object') continue;
+        const partObj = p as { text?: unknown; thought?: unknown };
+        if (partObj.thought === true) continue;
+        if (typeof partObj.text === 'string' && partObj.text.length > 0) {
+          textChunks.push(partObj.text);
+        }
+      }
+      const text = textChunks.join('\n').trim();
+      parsedRows.push({
+        id: row.id,
+        role: row.role,
+        text,
+        hasFunctionCall,
+        createdAt: row.created_at,
+      });
+      if (row.role === 'model' && !hasFunctionCall) {
+        modelTimestamps.add(row.created_at);
+      }
+    }
+
+    const receiptMap = new Map<number, string[]>();
+    if (modelTimestamps.size > 0) {
+      const tsList = Array.from(modelTimestamps);
+      const placeholders = tsList.map(() => '?').join(', ');
+      const ledgerRows = this.db
+        .prepare(
+          `SELECT created_at, receipt
+           FROM action_ledger
+           WHERE chat_id = ?
+             AND surface IN ('pwa', 'telegram')
+             AND created_at IN (${placeholders})
+           ORDER BY id ASC`
+        )
+        .all(chatId, ...tsList) as unknown as Array<{ created_at: number; receipt: string }>;
+      for (const lr of ledgerRows) {
+        const list = receiptMap.get(lr.created_at) ?? [];
+        if (!list.includes(lr.receipt)) {
+          list.push(lr.receipt);
+          receiptMap.set(lr.created_at, list);
+        }
+      }
+    }
+
+    const visibleCandidates = parsedRows.filter((item) => {
+      if (item.role === 'user') return item.text.length > 0;
+      if (item.text.length > 0) return true;
+      return !item.hasFunctionCall && receiptMap.has(item.createdAt);
+    });
+
+    // Attach verified receipts only to the final non-functionCall model turn for a timestamp
+    // so intermediate "Let me check..." + functionCall hops never suppress receipts.
+    const finalModelCountByTs = new Map<number, number>();
+    for (const item of visibleCandidates) {
+      if (item.role === 'model' && !item.hasFunctionCall) {
+        finalModelCountByTs.set(
+          item.createdAt,
+          (finalModelCountByTs.get(item.createdAt) ?? 0) + 1
+        );
+      }
+    }
+
+    const messages: VisibleChatMessage[] = visibleCandidates.map((item) => ({
+      id: item.id,
+      role: item.role,
+      text: item.text,
+      receipts:
+        item.role === 'model' &&
+        !item.hasFunctionCall &&
+        finalModelCountByTs.get(item.createdAt) === 1
+          ? receiptMap.get(item.createdAt) ?? []
+          : [],
+      createdAt: item.createdAt,
+    }));
+
+    return messages.slice(-safeLimit);
   }
 
   addReminder(chatId: string, message: string, targetTimeMs: number): ReminderRow {
@@ -718,6 +873,32 @@ export class KairosDb {
          ORDER BY id ASC`
       )
       .all(String(chatId), kind) as unknown as PendingActionRow[];
+  }
+
+  listAllPendingActions(limit: number = 50): PendingActionRow[] {
+    const finiteLimit = Number.isFinite(limit) ? limit : 50;
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(finiteLimit)));
+    return this.db
+      .prepare(
+        `SELECT * FROM pending_actions
+         WHERE status = 'pending'
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(safeLimit) as unknown as PendingActionRow[];
+  }
+
+  listRecentResolvedPendingActions(limit: number = 15): PendingActionRow[] {
+    const finiteLimit = Number.isFinite(limit) ? limit : 15;
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(finiteLimit)));
+    return this.db
+      .prepare(
+        `SELECT * FROM pending_actions
+         WHERE status != 'pending'
+         ORDER BY resolved_at DESC, id DESC
+         LIMIT ?`
+      )
+      .all(safeLimit) as unknown as PendingActionRow[];
   }
 
   listUndeliveredPendingActions(

@@ -2,7 +2,8 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
 import { createKairosBot, scrubBotToken } from './bot';
-import { runMorningBriefing } from './briefing';
+import { LAST_HEADLESS_BRIEFING_KV_KEY, runMorningBriefing } from './briefing';
+export { LAST_HEADLESS_BRIEFING_KV_KEY };
 import { loadConfig, type AppConfig } from './config';
 import { createControlPanelHandler, type ControlPanelProbeHooks } from './controlPanel';
 import { KairosDb, type PendingActionRow } from './db';
@@ -41,7 +42,7 @@ import {
   RuntimeSettingsStore,
   type PublicSettingsSnapshot,
 } from './runtimeSettings';
-import { ToolRegistry, formatLocalYmd } from './tools';
+import { ToolRegistry } from './tools';
 import { createCalendarTools } from './tools/calendarTools';
 import { createStateTools } from './tools/stateTools';
 import { createVaultTools, ensureInboxExists } from './tools/vaultTools';
@@ -50,7 +51,6 @@ import { createWebTools } from './tools/webTools';
 const MAX_KNOWN_SECRETS = 64;
 const ALLOWED_CALENDAR_BACKENDS = new Set(['none', 'ics', 'caldav', 'google']);
 const ALLOWED_BOOL_VALUES = new Set(['true', 'false', '1', '0', 'yes', 'no']);
-export const LAST_HEADLESS_BRIEFING_KV_KEY = 'last_headless_briefing_v1';
 
 export function validateLlmBaseUrlForRuntime(rawUrl: string, label: string): string {
   const trimmed = (rawUrl || '').trim();
@@ -644,19 +644,27 @@ export function createKairosApp(opts: CreateKairosAppOptions = {}): KairosAppHan
   let deliveryRouter!: DeliveryRouter;
   let supervisor!: RuntimeSupervisor;
 
+  const hasLocalPullSurface = () => isMcpTokenConfigured(supervisor.getConfig().mcpAuthToken);
+
   const resolveDefaultChatId = (): string => {
     const primary = db.getPrimaryChatId();
     if (primary) return primary;
-    return deliveryRouter.hasEnabledPushChannel() ? 'mcp' : LOCAL_FALLBACK_CHAT_ID;
+    return hasLocalPullSurface() || !deliveryRouter.hasEnabledPushChannel()
+      ? LOCAL_FALLBACK_CHAT_ID
+      : 'mcp';
   };
 
   const getFallbackApprovalChatId = (): string | null =>
-    deliveryRouter.hasEnabledPushChannel() ? null : LOCAL_FALLBACK_CHAT_ID;
+    hasLocalPullSurface() || !deliveryRouter.hasEnabledPushChannel()
+      ? LOCAL_FALLBACK_CHAT_ID
+      : null;
 
   const resolveImapTargetChatId = (): string | null => {
     const primary = db.getPrimaryChatId();
     if (primary) return primary;
-    return deliveryRouter.hasEnabledPushChannel() ? null : LOCAL_FALLBACK_CHAT_ID;
+    return hasLocalPullSurface() || !deliveryRouter.hasEnabledPushChannel()
+      ? LOCAL_FALLBACK_CHAT_ID
+      : null;
   };
 
   supervisor = new RuntimeSupervisor({
@@ -680,7 +688,7 @@ export function createKairosApp(opts: CreateKairosAppOptions = {}): KairosAppHan
   const runHeadlessBriefing = async () => {
     const now = nowFn();
     const tz = supervisor.getConfig().timezone;
-    const result = await runMorningBriefing({
+    await runMorningBriefing({
       vaultDir: supervisor.getConfig().vaultDir,
       timezone: tz,
       db,
@@ -689,17 +697,6 @@ export function createKairosApp(opts: CreateKairosAppOptions = {}): KairosAppHan
       now,
       scrubErrorFn: (raw) => supervisor.scrubError(raw),
     });
-    db.setKv(
-      LAST_HEADLESS_BRIEFING_KV_KEY,
-      JSON.stringify({
-        runId: result.runId,
-        runDate: formatLocalYmd(now, tz),
-        text: result.text,
-        modelUsed: result.modelUsed,
-        fallbackUsed: result.fallbackUsed,
-        createdAtMs: now.getTime(),
-      })
-    );
   };
 
   deliveryRouter = new DeliveryRouter({
@@ -731,6 +728,9 @@ export function createKairosApp(opts: CreateKairosAppOptions = {}): KairosAppHan
       getScrubSecrets: () => supervisor.getScrubSecrets(),
       nowFn,
       callApiOverride: opts.telegramCallApiOverride,
+      onPendingActionResolved: async (row) => {
+        await deliveryRouter.notifyPendingActionResolved(row, 'telegram');
+      },
     });
     deliveryRouter.registerChannel(
       createTelegramDeliveryChannel({
@@ -775,6 +775,9 @@ export function createKairosApp(opts: CreateKairosAppOptions = {}): KairosAppHan
     try {
       const chatId = db.getPrimaryChatId();
       if (!chatId && deliveryRouter.hasEnabledPushChannel()) {
+        if (hasLocalPullSurface()) {
+          await runHeadlessBriefing();
+        }
         return;
       }
       await deliveryRouter.deliverMorningBriefing(chatId);

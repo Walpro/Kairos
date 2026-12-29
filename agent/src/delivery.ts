@@ -178,9 +178,13 @@ export class DeliveryRouter {
     return delivered;
   }
 
-  async notifyPendingActionResolved(row: PendingActionRow): Promise<void> {
+  async notifyPendingActionResolved(
+    row: PendingActionRow,
+    excludeChannelId?: string
+  ): Promise<void> {
     for (const ch of this.channels) {
       if (!ch.enabled || !ch.onPendingActionResolved) continue;
+      if (excludeChannelId && ch.id === excludeChannelId) continue;
       try {
         await ch.onPendingActionResolved(row);
       } catch (err) {
@@ -199,6 +203,8 @@ export function createTelegramDeliveryChannel(opts: {
   onFatalLaunchError?: (err: unknown) => void;
 }): DeliveryChannel {
   const { botHandle, allowedUserCount, launchBot = true, onFatalLaunchError } = opts;
+  const isTelegramChatId = (id: string | undefined | null): boolean =>
+    Boolean(id && id !== LOCAL_FALLBACK_CHAT_ID && id !== 'mcp');
   return {
     id: 'telegram',
     enabled: true,
@@ -229,23 +235,30 @@ export function createTelegramDeliveryChannel(opts: {
       }
     },
     deliverMorningBriefing: async (targetChatId: string) => {
+      if (!isTelegramChatId(targetChatId)) return false;
       await botHandle.deliverMorningBriefingToChat(targetChatId);
       return true;
     },
     deliverUserProfileProposal: async (row: PendingActionRow) => {
+      if (!isTelegramChatId(row.chat_id)) return false;
       await botHandle.deliverUserProfileProposalToChat(row);
       return true;
     },
     deliverDropzoneProposal: async (row: PendingActionRow, fallbackNotice?: string) => {
+      if (!isTelegramChatId(row.chat_id)) return false;
       await botHandle.deliverDropzoneProposalToChat(row, fallbackNotice);
       return true;
     },
     deliverReminder: async (reminder: ReminderRow) => {
+      if (!isTelegramChatId(reminder.chat_id)) return false;
       await botHandle.bot.telegram.sendMessage(
         reminder.chat_id,
         `🔔 Reminder\n\n${reminder.message}`
       );
       return true;
+    },
+    onPendingActionResolved: async (row: PendingActionRow) => {
+      await botHandle.syncResolvedPendingActionOnTelegram(row);
     },
   };
 }

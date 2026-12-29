@@ -7,7 +7,7 @@ export function createStateTools(db: KairosDb): KairosTool[] {
     {
       declaration: {
         name: 'scheduleReminder',
-        description: 'Schedule a Telegram reminder notification either after delayMinutes OR at an exact ISO timestamp (triggerAtIso). Use addBriefingAgendaItem instead if the user wants it mentioned in a future morning briefing.',
+        description: 'Schedule a reminder notification either after delayMinutes OR at an exact ISO timestamp (triggerAtIso). Use addBriefingAgendaItem instead if the user wants it mentioned in a future morning briefing.',
         parametersJsonSchema: {
           type: 'object',
           properties: {
@@ -61,7 +61,7 @@ export function createStateTools(db: KairosDb): KairosTool[] {
     {
       declaration: {
         name: 'listReminders',
-        description: 'List all pending Telegram reminders.',
+        description: 'List all pending reminders.',
         parametersJsonSchema: {
           type: 'object',
           properties: {},
@@ -82,7 +82,7 @@ export function createStateTools(db: KairosDb): KairosTool[] {
     {
       declaration: {
         name: 'cancelReminder',
-        description: 'Cancel a pending Telegram reminder by its numeric ID.',
+        description: 'Cancel a pending reminder by its numeric ID.',
         parametersJsonSchema: {
           type: 'object',
           properties: {

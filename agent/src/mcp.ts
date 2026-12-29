@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import type { KairosDb, PendingActionRow } from './db';
+import { LOCAL_FALLBACK_CHAT_ID } from './delivery';
 import type { CalendarProvider } from './providers/calendar';
 import { safeVaultPath } from './security';
 import { ToolRegistry } from './tools';
@@ -134,7 +135,11 @@ export function createMcpToolRegistry(deps: Omit<KairosMcpDeps, 'authToken' | 'n
     return {
       ...tool,
       execute: async (args: Record<string, any>, ctx: any) => {
-        if (!ctx.chatId || ctx.chatId === 'mcp' || !deps.db.getPrimaryChatId()) {
+        if (
+          !ctx.chatId ||
+          ctx.chatId === 'mcp' ||
+          (ctx.chatId !== LOCAL_FALLBACK_CHAT_ID && !deps.db.getPrimaryChatId())
+        ) {
           return {
             result:
               'Error: No primary Telegram chat registered yet. Send /start to Kairos on Telegram first so reminders have a target chat.',
@@ -195,7 +200,7 @@ export function createMcpToolRegistry(deps: Omit<KairosMcpDeps, 'authToken' | 'n
           },
           surface: {
             type: 'string',
-            description: 'Optional surface filter (telegram, confirm_card, mcp, cron).',
+            description: 'Optional surface filter (telegram, pwa, confirm_card, mcp, cron).',
           },
         },
       },

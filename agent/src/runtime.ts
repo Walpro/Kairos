@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { Content, Part } from '@google/genai';
-import type { KairosDb } from './db';
+import type { ActionSurface, KairosDb } from './db';
 import { isCoreToolName, type LlmClient } from './llm';
 import { formatLocalDateTime, formatLocalYmd, type ToolRegistry } from './tools';
 import { readUserProfileMarkdown } from './userProfile';
@@ -212,6 +212,7 @@ export interface AgentTurnDeps {
   llm: LlmClient;
   tools: ToolRegistry;
   calendarMode?: CalendarModeHint;
+  surface?: ActionSurface;
   now?: Date;
 }
 
@@ -324,7 +325,7 @@ export async function runAgentTurn(
     : result.rawModelContent;
 
   newTurns.push(sanitizedFinalContent);
-  deps.db.appendChatTurns(chatId, newTurns);
+  deps.db.appendChatTurns(chatId, newTurns, 60, now.getTime());
 
   // Deduplicate exact (toolName, receipt) pairs when recording to the durable action ledger
   const seenLedgerKeys = new Set<string>();
@@ -334,7 +335,7 @@ export async function runAgentTurn(
     seenLedgerKeys.add(key);
     deps.db.recordVerifiedAction({
       chatId,
-      surface: 'telegram',
+      surface: deps.surface ?? 'telegram',
       toolName: entry.toolName,
       receipt: entry.receipt,
       modelUsed: result.modelUsed,

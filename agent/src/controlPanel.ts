@@ -32,6 +32,14 @@ import {
   redactUrlSecretsInText,
   safeFetchIcsFeed,
 } from './providers/calendar';
+import {
+  PWA_ICON_SVG,
+  PWA_MANIFEST_JSON,
+  PWA_SERVICE_WORKER_JS,
+  getPwaIconPng,
+} from './pwaAssets';
+import { createPwaCompanionHandler } from './pwaCompanion';
+import { PWA_APP_JS } from './pwaUi';
 import { RuntimeSettingsReadOnlyError, type RuntimeSettingsStore } from './runtimeSettings';
 import { validateLlmBaseUrlForRuntime, type RuntimeSupervisor } from './runtimeSupervisor';
 import { resolveAndValidateExternalUrl, type DnsLookupFn } from './security';
@@ -245,10 +253,27 @@ function sendText(
   res: http.ServerResponse,
   statusCode: number,
   contentType: string,
-  body: string
+  body: string,
+  extraHeaders: Record<string, string> = {}
 ): void {
   applySecurityHeaders(res);
-  res.writeHead(statusCode, { 'Content-Type': contentType });
+  res.writeHead(statusCode, { 'Content-Type': contentType, ...extraHeaders });
+  res.end(body);
+}
+
+function sendBinary(
+  res: http.ServerResponse,
+  statusCode: number,
+  contentType: string,
+  body: Buffer,
+  extraHeaders: Record<string, string> = {}
+): void {
+  applySecurityHeaders(res);
+  res.writeHead(statusCode, {
+    'Content-Type': contentType,
+    'Content-Length': String(body.byteLength),
+    ...extraHeaders,
+  });
   res.end(body);
 }
 
@@ -459,18 +484,24 @@ export function createControlPanelHandler(
     rateBuckets.set(key, recent);
   };
 
-  const getSessionFromCookie = (req: http.IncomingMessage, nowMs: number): SessionEntry | null => {
+  const getSessionStateFromCookie = (
+    req: http.IncomingMessage,
+    nowMs: number
+  ): { session: SessionEntry | null; hasCookie: boolean; expired: boolean } => {
     const cookies = parseCookies(req.headers.cookie);
     const sessionId = cookies[SESSION_COOKIE_NAME];
-    if (!sessionId) return null;
+    if (!sessionId) return { session: null, hasCookie: false, expired: false };
     const entry = sessions.get(sessionId);
-    if (!entry) return null;
+    if (!entry) return { session: null, hasCookie: true, expired: false };
     if (entry.expiresAtMs <= nowMs) {
       sessions.delete(sessionId);
-      return null;
+      return { session: null, hasCookie: true, expired: true };
     }
-    return entry;
+    return { session: entry, hasCookie: true, expired: false };
   };
+
+  const getSessionFromCookie = (req: http.IncomingMessage, nowMs: number): SessionEntry | null =>
+    getSessionStateFromCookie(req, nowMs).session;
 
   const parseJsonBody = async (
     req: http.IncomingMessage,
@@ -481,6 +512,7 @@ export function createControlPanelHandler(
       .split(';')[0]
       .trim();
     if (mediaType !== 'application/json') {
+      req.resume();
       sendJson(res, 415, { error: 'Content-Type must be application/json' });
       return null;
     }
@@ -519,6 +551,7 @@ export function createControlPanelHandler(
     nowMs: number
   ): { ok: true; session?: SessionEntry } | { ok: false } => {
     if (!isMcpTokenConfigured(deps.authToken)) {
+      req.resume();
       sendJson(res, 503, {
         error: 'Control Panel disabled: configure MCP_AUTH_TOKEN (>= 16 chars).',
       });
@@ -527,6 +560,7 @@ export function createControlPanelHandler(
 
     if (req.headers.authorization) {
       if (isRateLimited(req, nowMs)) {
+        req.resume();
         sendJson(
           res,
           429,
@@ -537,14 +571,29 @@ export function createControlPanelHandler(
       }
       if (!verifyMcpBearerAuth(req.headers.authorization, deps.authToken)) {
         recordAuthFailure(req, nowMs);
+        req.resume();
         sendJson(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
         return { ok: false };
       }
       return { ok: true };
     }
 
-    const session = getSessionFromCookie(req, nowMs);
-    if (!session) {
+    const cookieState = getSessionStateFromCookie(req, nowMs);
+    if (cookieState.hasCookie && isRateLimited(req, nowMs)) {
+      req.resume();
+      sendJson(
+        res,
+        429,
+        { error: 'Too many failed authentication attempts. Try again in 60 seconds.' },
+        { 'Retry-After': '60' }
+      );
+      return { ok: false };
+    }
+    if (!cookieState.session) {
+      if (cookieState.hasCookie && !cookieState.expired) {
+        recordAuthFailure(req, nowMs);
+      }
+      req.resume();
       sendJson(res, 401, { error: 'Unauthorized' });
       return { ok: false };
     }
@@ -552,14 +601,26 @@ export function createControlPanelHandler(
     const method = (req.method || 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
       const csrfHeader = String(req.headers['x-kairos-csrf'] || '');
-      if (!timingSafeEquals(csrfHeader, session.csrfToken)) {
+      if (!timingSafeEquals(csrfHeader, cookieState.session.csrfToken)) {
+        req.resume();
         sendJson(res, 403, { error: 'Invalid or missing CSRF token' });
         return { ok: false };
       }
     }
 
-    return { ok: true, session };
+    return { ok: true, session: cookieState.session };
   };
+
+  const pwaCompanionHandler = createPwaCompanionHandler({
+    db: deps.db,
+    supervisor: deps.supervisor,
+    deliveryRouter: deps.deliveryRouter,
+    authToken: deps.authToken,
+    nowFn,
+    sendJson,
+    scrubError: (err, extraSecrets = []) =>
+      scrubControlError(err, [...collectProbeSecrets(deps.supervisor, deps.authToken), ...extraSecrets]),
+  });
 
   const buildProbeEnv = (
     rawDraft: unknown
@@ -590,8 +651,8 @@ export function createControlPanelHandler(
       return;
     }
 
-    // Static strict-CSP UI assets
-    if (method === 'GET' && reqPath === '/') {
+    // Static strict-CSP UI & PWA assets
+    if (method === 'GET' && (reqPath === '/' || reqPath === '/app')) {
       sendText(res, 200, 'text/html; charset=utf-8', CONTROL_PANEL_HTML);
       return;
     }
@@ -603,6 +664,32 @@ export function createControlPanelHandler(
       sendText(res, 200, 'application/javascript; charset=utf-8', CONTROL_PANEL_JS);
       return;
     }
+    if (method === 'GET' && reqPath === '/ui/pwa.js') {
+      sendText(res, 200, 'application/javascript; charset=utf-8', PWA_APP_JS);
+      return;
+    }
+    if (method === 'GET' && reqPath === '/manifest.webmanifest') {
+      sendText(res, 200, 'application/manifest+json; charset=utf-8', PWA_MANIFEST_JSON);
+      return;
+    }
+    if (method === 'GET' && reqPath === '/sw.js') {
+      sendText(res, 200, 'application/javascript; charset=utf-8', PWA_SERVICE_WORKER_JS, {
+        'Service-Worker-Allowed': '/',
+      });
+      return;
+    }
+    if (method === 'GET' && reqPath === '/ui/icon.svg') {
+      sendText(res, 200, 'image/svg+xml; charset=utf-8', PWA_ICON_SVG);
+      return;
+    }
+    if (method === 'GET' && reqPath === '/ui/icon-192.png') {
+      sendBinary(res, 200, 'image/png', getPwaIconPng(192));
+      return;
+    }
+    if (method === 'GET' && reqPath === '/ui/icon-512.png') {
+      sendBinary(res, 200, 'image/png', getPwaIconPng(512));
+      return;
+    }
     if (method === 'GET' && reqPath === '/favicon.ico') {
       applySecurityHeaders(res);
       res.writeHead(204);
@@ -610,18 +697,28 @@ export function createControlPanelHandler(
       return;
     }
 
-    if (!reqPath.startsWith('/api/control/')) {
+    if (!reqPath.startsWith('/api/')) {
+      req.resume();
       sendJson(res, 404, { error: 'Not found' });
       return;
     }
 
     if (String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site') {
+      req.resume();
       sendJson(res, 403, { error: 'Cross-site request blocked' });
       return;
     }
 
-    if (method === 'POST' && !isSameHostOrigin(req.headers.origin, req.headers.host)) {
+    if (method !== 'GET' && method !== 'HEAD' && !isSameHostOrigin(req.headers.origin, req.headers.host)) {
+      req.resume();
       sendJson(res, 403, { error: 'Cross-origin request blocked' });
+      return;
+    }
+
+    if (!reqPath.startsWith('/api/control/')) {
+      const auth = authenticateApiRequest(req, res, nowMs);
+      if (!auth.ok) return;
+      await pwaCompanionHandler(req, res, nowMs);
       return;
     }
 
