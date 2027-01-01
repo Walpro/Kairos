@@ -246,7 +246,7 @@ LLM_CHAIN=gemini-3.5-flash-lite,openai:gpt-4o-mini,ollama:qwen2.5:3b-instruct-q4
 
 ## Managed EU-Hosted Waitlist
 
-Want Kairos without running Docker, backups, or a forwarding mail alias yourself? Join the single-tenant EU-hosted waitlist discussion at **[github.com/kairos-os/kairos/discussions](https://github.com/kairos-os/kairos/discussions)** — isolated container per user, zero shared memory, powered by this exact open-source engine.
+Want Kairos without running Docker, backups, or a forwarding mail alias yourself? Join the single-tenant EU-hosted waitlist discussion at **[github.com/Walpro/Kairos/discussions](https://github.com/Walpro/Kairos/discussions)** — isolated container per user, zero shared memory, powered by this exact open-source engine.
 
 ---
 
