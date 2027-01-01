@@ -1,5 +1,21 @@
 import { Context, Markup, Telegraf } from 'telegraf';
 import { formatBackupStatusLine, readBackupStatus, runMorningBriefing } from './briefing';
+import {
+  CHECKIN_NOTE_PROMPT_KV_KEY,
+  adjustGoalMilestone,
+  appendLoopFeedback,
+  buildDailyCheckinState,
+  formatLocalHm,
+  formatLoopReviewCard,
+  formatTelegramCheckinCard,
+  getTodayCalendarSummarySafely,
+  markAllRelevantCheckinItemsDone,
+  parseCheckinCallbackData,
+  parseVaultGoals,
+  saveDailyCheckin,
+  toggleDailyCheckinItem,
+  type CheckinViewMode,
+} from './checkin';
 import type { KairosDb, PendingActionRow } from './db';
 import {
   MAX_DROPZONE_FILE_BYTES,
@@ -20,7 +36,7 @@ import { scrubImapSecrets } from './imap';
 import { redactUrlSecretsInText, type CalendarProvider } from './providers/calendar';
 import { runAgentTurn, type CalendarModeHint } from './runtime';
 import { isAuthorizedTelegramUser } from './security';
-import { formatLocalDateTime, type ToolRegistry } from './tools';
+import { formatLocalDateTime, formatLocalYmd, type ToolRegistry } from './tools';
 import { readOpenInboxItems } from './tools/vaultTools';
 import {
   buildUserProfileCallbackData,
@@ -70,6 +86,7 @@ export interface CreateKairosBotDeps {
 export interface KairosBotHandle {
   bot: Telegraf;
   deliverMorningBriefingToChat: (targetChatId: string) => Promise<void>;
+  deliverEveningCheckinToChat: (targetChatId: string, dateYmd?: string) => Promise<void>;
   deliverUserProfileProposalToChat: (row: PendingActionRow) => Promise<void>;
   deliverDropzoneProposalToChat: (row: PendingActionRow, fallbackNotice?: string) => Promise<void>;
   syncResolvedPendingActionOnTelegram: (row: PendingActionRow) => Promise<void>;
@@ -437,6 +454,15 @@ function getCalendarModeHint(provider: CalendarProvider): CalendarModeHint {
   return provider.readOnly ? 'readonly' : 'readwrite';
 }
 
+/** Telegram "Menu" button commands (setMyCommands) — habit loop first, kept to 5 for zero-friction discovery. */
+export const TELEGRAM_COMMAND_MENU: ReadonlyArray<{ command: string; description: string }> = [
+  { command: 'checkin', description: "Today's habits — 1 tap each" },
+  { command: 'loop', description: 'Quarter progress' },
+  { command: 'briefing', description: 'Morning briefing now' },
+  { command: 'feedback', description: 'Tell me what feels clunky' },
+  { command: 'help', description: 'All commands' },
+];
+
 export function scrubBotToken(text: string, botToken: string): string {
   let out = text;
   if (botToken) {
@@ -594,6 +620,46 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     if (lastMsg?.message_id) {
       deps.db.setBriefingTelegramMessageId(result.runId, lastMsg.message_id);
     }
+  }
+
+  function buildCheckinMarkup(
+    buttons: Array<Array<{ text: string; callbackData: string }>>
+  ) {
+    if (buttons.length === 0) return undefined;
+    return Markup.inlineKeyboard(
+      buttons.map((row) =>
+        row.map((btn) => Markup.button.callback(btn.text, btn.callbackData))
+      )
+    );
+  }
+
+  async function deliverEveningCheckinToChat(
+    targetChatId: string,
+    dateYmd?: string
+  ): Promise<void> {
+    const now = nowFn();
+    const todayYmd = formatLocalYmd(now, deps.timezone);
+    const targetDate = dateYmd || todayYmd;
+    const calendarSummary =
+      targetDate === todayYmd
+        ? await getTodayCalendarSummarySafely(deps.calendarProvider, deps.timezone, now)
+        : undefined;
+    let openInboxItems: string[] = [];
+    try {
+      openInboxItems = readOpenInboxItems(deps.vaultDir);
+    } catch {
+      openInboxItems = [];
+    }
+    const state = buildDailyCheckinState({
+      vaultDir: deps.vaultDir,
+      todayYmd: targetDate,
+      timezone: deps.timezone,
+      calendarSummary,
+      openInboxItems,
+    });
+    const card = formatTelegramCheckinCard(state);
+    const markup = buildCheckinMarkup(card.buttons);
+    await bot.telegram.sendMessage(targetChatId, card.text, markup);
   }
 
   async function deliverDropzoneProposalToChat(
@@ -782,14 +848,12 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
     }
     await ctx.reply(
       [
-        'Kairos is online.',
+        'Kairos is online. Just talk to me, or tap a command:',
         '',
-        'Commands:',
-        "• /briefing — Send today's morning briefing now",
-        '• /status — System health, calendar & telemetry',
-        '• /recent — Recent verified actions audit log',
-        '• /reset — Clear conversation memory',
-        '• /help — Show this help',
+        '/checkin — today\'s habits (1 tap each)',
+        '/loop — quarter progress',
+        '/briefing — morning briefing now',
+        '/help — everything else',
       ].join('\n')
     );
   });
@@ -797,14 +861,18 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
   bot.help(async (ctx) => {
     await ctx.reply(
       [
-        'Kairos Commands:',
-        '• /briefing — Generate Morning Briefing on demand',
-        '• /status — Check health, backups, reminders, Inbox & dogfood stats',
-        '• /recent — List last 5 verified actions from SQLite ledger',
-        '• /reset — Clear recent chat history',
+        'Habits',
+        '/checkin — today\'s checklist (tap to tick, ⋯ More for notes & milestones)',
+        '/loop — quarter progress',
+        '/feedback <text> — tell me what feels clunky',
         '',
-        'Every write action appends a "✅ Verified Actions:" receipt footer.',
-        'Drop a PDF, photo, voice note, or forwarded message for 1-tap capture.',
+        'Assistant',
+        '/briefing — morning briefing now',
+        '/status — health, backups & stats',
+        '/recent — last 5 verified actions',
+        '/reset — clear chat memory',
+        '',
+        'Or just type, or drop a PDF, photo, voice note, or forward.',
       ].join('\n')
     );
   });
@@ -884,6 +952,257 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
       await ctx.reply(`Failed to send briefing: ${safeErr}`);
     }
   });
+
+  bot.command('checkin', async (ctx) => {
+    const chatId = String(ctx.chat?.id || '');
+    if (!chatId) return;
+    if (ctx.chat?.type === 'private') {
+      deps.db.setPrimaryChatId(chatId);
+    }
+    try {
+      await deliverEveningCheckinToChat(chatId);
+    } catch (err: any) {
+      const safeErr = scrubError(err?.message || String(err));
+      console.error('[Check-In] Manual /checkin error:', safeErr);
+      await ctx.reply(`Failed to open check-in: ${safeErr}`);
+    }
+  });
+
+  bot.command(['loop', 'progress'], async (ctx) => {
+    const chatId = String(ctx.chat?.id || '');
+    if (!chatId) return;
+    if (ctx.chat?.type === 'private') {
+      deps.db.setPrimaryChatId(chatId);
+    }
+    try {
+      const now = nowFn();
+      const todayYmd = formatLocalYmd(now, deps.timezone);
+      const calendarSummary = await getTodayCalendarSummarySafely(
+        deps.calendarProvider,
+        deps.timezone,
+        now
+      );
+      let openInboxItems: string[] = [];
+      try {
+        openInboxItems = readOpenInboxItems(deps.vaultDir);
+      } catch {
+        openInboxItems = [];
+      }
+      const state = buildDailyCheckinState({
+        vaultDir: deps.vaultDir,
+        todayYmd,
+        timezone: deps.timezone,
+        calendarSummary,
+        openInboxItems,
+      });
+      await sendLongReply(ctx, formatLoopReviewCard(state));
+    } catch (err: any) {
+      const safeErr = scrubError(err?.message || String(err));
+      console.error('[Check-In] /loop error:', safeErr);
+      await ctx.reply(`Failed to build loop scorecard: ${safeErr}`);
+    }
+  });
+
+  bot.command('feedback', async (ctx) => {
+    const chatId = String(ctx.chat?.id || '');
+    if (!chatId) return;
+    if (ctx.chat?.type === 'private') {
+      deps.db.setPrimaryChatId(chatId);
+    }
+    const rawText = String((ctx.message as any)?.text || '');
+    const feedbackText = rawText.replace(/^\/feedback(?:@\S+)?\s*/i, '').trim();
+    if (!feedbackText) {
+      await ctx.reply('Send /feedback followed by what worked or felt clunky.');
+      return;
+    }
+    const now = nowFn();
+    try {
+      const res = appendLoopFeedback({
+        vaultDir: deps.vaultDir,
+        dateYmd: formatLocalYmd(now, deps.timezone),
+        updatedHm: formatLocalHm(now, deps.timezone),
+        surface: 'telegram',
+        text: feedbackText,
+      });
+      deps.db.recordVerifiedAction({
+        chatId,
+        surface: 'telegram',
+        toolName: 'saveLoopFeedback',
+        receipt: res.receipt,
+        modelUsed: 'telegram-feedback',
+        createdAtMs: now.getTime(),
+      });
+      await ctx.reply(
+        `Feedback saved — thank you!\n\n──────────────\n✅ Verified Actions:\n• ${res.receipt}`
+      );
+    } catch (err: any) {
+      const safeErr = scrubError(err?.message || String(err));
+      console.error('[Check-In] /feedback error:', safeErr);
+      await ctx.reply(`Could not save feedback: ${safeErr}`);
+    }
+  });
+
+  bot.command('cancel', async (ctx) => {
+    const chatId = String(ctx.chat?.id || '');
+    if (!chatId) return;
+    const rawPrompt = deps.db.getKv(CHECKIN_NOTE_PROMPT_KV_KEY);
+    if (rawPrompt) {
+      try {
+        const parsed = JSON.parse(rawPrompt) as { chatId?: string };
+        if (parsed.chatId === chatId) {
+          deps.db.setKv(CHECKIN_NOTE_PROMPT_KV_KEY, '');
+          await ctx.reply('Note cancelled.');
+          return;
+        }
+      } catch {
+        deps.db.setKv(CHECKIN_NOTE_PROMPT_KV_KEY, '');
+      }
+    }
+    await ctx.reply('Nothing pending to cancel.');
+  });
+
+  bot.action(
+    /^ci:(t|all|note|msmenu|ms|msd|back|fb|more|prog):(\d{8})(?::([a-z0-9_-]{1,36}))?$/,
+    async (ctx) => {
+      const parsedCb = parseCheckinCallbackData(String((ctx.callbackQuery as any)?.data || ''));
+      if (!parsedCb) {
+        await ctx.answerCbQuery('Invalid check-in action.').catch(() => {});
+        return;
+      }
+      const rawChatId = ctx.chat?.id ?? (ctx.callbackQuery as any)?.message?.chat?.id;
+      const chatId = rawChatId !== undefined && rawChatId !== null ? String(rawChatId) : '';
+      if (!chatId) {
+        await ctx.answerCbQuery('Unable to verify chat.').catch(() => {});
+        return;
+      }
+      const now = nowFn();
+      const updatedHm = formatLocalHm(now, deps.timezone);
+      const messageId = (ctx.callbackQuery as any)?.message?.message_id as number | undefined;
+
+      const refreshCard = async (state: ReturnType<typeof buildDailyCheckinState>, viewMode: CheckinViewMode) => {
+        const card = formatTelegramCheckinCard(state, viewMode);
+        const markup = buildCheckinMarkup(card.buttons);
+        await ctx
+          .editMessageText(card.text, markup ? { reply_markup: markup.reply_markup } : undefined)
+          .catch((err) => {
+            const msg = String((err as any)?.description || (err as any)?.message || err);
+            if (!/message is not modified/i.test(msg)) {
+              console.warn('[Check-In] editMessageText warning:', scrubError(msg));
+            }
+          });
+      };
+
+      if (
+        parsedCb.action === 'msmenu' ||
+        parsedCb.action === 'back' ||
+        parsedCb.action === 'more' ||
+        parsedCb.action === 'prog'
+      ) {
+        const state = buildDailyCheckinState({
+          vaultDir: deps.vaultDir,
+          todayYmd: parsedCb.dateYmd,
+          timezone: deps.timezone,
+        });
+        const viewByAction: Record<string, CheckinViewMode> = {
+          msmenu: 'milestones',
+          back: 'main',
+          more: 'more',
+          prog: 'progress',
+        };
+        await ctx.answerCbQuery().catch(() => {});
+        await refreshCard(state, viewByAction[parsedCb.action]);
+        return;
+      }
+
+      if (parsedCb.action === 'note') {
+        await ctx.answerCbQuery().catch(() => {});
+        const promptMsg = await ctx
+          .reply('📝 Type your note for today.\nTip: start with a goal name (e.g. "reading: great chapter") to attach it there. /cancel to skip.', {
+            reply_markup: { force_reply: true, input_field_placeholder: 'How did today go?' },
+          } as any)
+          .catch(() => undefined);
+        deps.db.setKv(
+          CHECKIN_NOTE_PROMPT_KV_KEY,
+          JSON.stringify({
+            chatId,
+            dateYmd: parsedCb.dateYmd,
+            messageId: messageId ?? null,
+            promptMessageId: (promptMsg as any)?.message_id ?? null,
+            expiresAtMs: now.getTime() + 15 * 60_000,
+          })
+        );
+        return;
+      }
+
+      let result;
+      let nextViewMode: CheckinViewMode = 'main';
+      let toast = '';
+      try {
+        if (parsedCb.action === 'all') {
+          result = markAllRelevantCheckinItemsDone({
+            vaultDir: deps.vaultDir,
+            dateYmd: parsedCb.dateYmd,
+            updatedHm,
+          });
+          toast = '✨ All done — loop closed!';
+        } else if (parsedCb.action === 'fb') {
+          result = saveDailyCheckin({
+            vaultDir: deps.vaultDir,
+            dateYmd: parsedCb.dateYmd,
+            loopPulse: parsedCb.pulse!,
+            updatedHm,
+          });
+          toast = 'Thanks — noted.';
+        } else if (parsedCb.action === 'ms' || parsedCb.action === 'msd') {
+          result = adjustGoalMilestone({
+            vaultDir: deps.vaultDir,
+            dateYmd: parsedCb.dateYmd,
+            goal: parsedCb.goalId!,
+            delta: parsedCb.action === 'ms' ? 1 : -1,
+            updatedHm,
+          });
+          nextViewMode = 'milestones';
+          toast = parsedCb.action === 'ms' ? '🏅 +1 — nice work!' : 'Undone.';
+        } else {
+          result = toggleDailyCheckinItem({
+            vaultDir: deps.vaultDir,
+            dateYmd: parsedCb.dateYmd,
+            goalId: parsedCb.goalId!,
+            updatedHm,
+          });
+          const after = [...result.state.relevantItems, ...result.state.otherItems].find(
+            (i) => i.id === parsedCb.goalId
+          );
+          const label = after?.shortLabel || 'Goal';
+          if (after?.doneToday) {
+            const sprint =
+              after.sprintTarget !== undefined ? ` · ${after.sprintDone}/${after.sprintTarget} this quarter` : '';
+            const closed =
+              result.totalRelevant > 0 && result.completedCount >= result.totalRelevant ? ' — all done! ✨' : '';
+            toast = `✅ ${label}${sprint}${closed}`;
+          } else {
+            toast = `↩ ${label} unchecked`;
+          }
+        }
+      } catch (err: any) {
+        console.error('[Check-In] Action error:', scrubError(err?.message || String(err)));
+        await ctx.answerCbQuery('Update failed — check 09-Goals/.').catch(() => {});
+        return;
+      }
+
+      deps.db.recordVerifiedAction({
+        chatId,
+        surface: 'confirm_card',
+        toolName: 'saveDailyCheckin',
+        receipt: result.receipt,
+        modelUsed: 'telegram-checklist',
+        createdAtMs: now.getTime(),
+      });
+
+      await ctx.answerCbQuery(toast).catch(() => {});
+      await refreshCard(result.state, nextViewMode);
+    }
+  );
 
   bot.action(/^briefing_fb:(up|down):(\d+)$/, async (ctx) => {
     const rating = ctx.match[1] as 'up' | 'down';
@@ -1203,6 +1522,119 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
       deps.db.setPrimaryChatId(chatId);
     }
 
+    // Zero-LLM instant note capture triggered by [💬 Add Note] button on Check-In card
+    const rawNotePrompt = deps.db.getKv(CHECKIN_NOTE_PROMPT_KV_KEY);
+    if (rawNotePrompt) {
+      const now = nowFn();
+      let promptState: {
+        chatId?: string;
+        dateYmd?: string;
+        messageId?: number | null;
+        promptMessageId?: number | null;
+        expiresAtMs?: number;
+      } | null = null;
+      try {
+        promptState = JSON.parse(rawNotePrompt);
+      } catch {
+        deps.db.setKv(CHECKIN_NOTE_PROMPT_KV_KEY, '');
+      }
+      if (
+        promptState &&
+        promptState.chatId === chatId &&
+        typeof promptState.dateYmd === 'string' &&
+        typeof promptState.expiresAtMs === 'number'
+      ) {
+        deps.db.setKv(CHECKIN_NOTE_PROMPT_KV_KEY, '');
+        if (now.getTime() <= promptState.expiresAtMs) {
+          try {
+            const goals = parseVaultGoals(deps.vaultDir).goals;
+            const colonIdx = userText.indexOf(':');
+            let matchedGoalId: string | null = null;
+            let commentBody = '';
+            if (colonIdx > 0 && colonIdx <= 40) {
+              const candidate = userText.slice(0, colonIdx).trim().toLowerCase();
+              const rest = userText.slice(colonIdx + 1).trim();
+              if (rest) {
+                const exact =
+                  goals.find((g) => g.id === candidate) ||
+                  goals.find((g) => g.title.toLowerCase() === candidate);
+                const partial = !exact
+                  ? goals.filter((g) => g.id.includes(candidate) || g.title.toLowerCase().includes(candidate))
+                  : [];
+                const hit = exact || (partial.length === 1 ? partial[0] : undefined);
+                if (hit) {
+                  matchedGoalId = hit.id;
+                  commentBody = rest;
+                }
+              }
+            }
+
+            const updatedHm = formatLocalHm(now, deps.timezone);
+            const saveRes = matchedGoalId
+              ? (() => {
+                  const prevState = buildDailyCheckinState({
+                    vaultDir: deps.vaultDir,
+                    todayYmd: promptState!.dateYmd!,
+                    timezone: deps.timezone,
+                  });
+                  const existingItem =
+                    prevState.relevantItems.find((i) => i.id === matchedGoalId) ||
+                    prevState.otherItems.find((i) => i.id === matchedGoalId);
+                  return saveDailyCheckin({
+                    vaultDir: deps.vaultDir,
+                    dateYmd: promptState!.dateYmd!,
+                    items: [{ goal: matchedGoalId, done: Boolean(existingItem?.doneToday), comment: commentBody }],
+                    updatedHm,
+                  });
+                })()
+              : saveDailyCheckin({
+                  vaultDir: deps.vaultDir,
+                  dateYmd: promptState.dateYmd,
+                  eveningNote: userText,
+                  updatedHm,
+                });
+
+            deps.db.recordVerifiedAction({
+              chatId,
+              surface: 'telegram',
+              toolName: 'saveDailyCheckin',
+              receipt: saveRes.receipt,
+              modelUsed: 'telegram-note',
+              createdAtMs: now.getTime(),
+            });
+
+            if (promptState.messageId) {
+              const card = formatTelegramCheckinCard(saveRes.state, 'main');
+              const markup = buildCheckinMarkup(card.buttons);
+              await bot.telegram
+                .editMessageText(
+                  chatId,
+                  promptState.messageId,
+                  undefined,
+                  card.text,
+                  markup ? { reply_markup: markup.reply_markup } : undefined
+                )
+                .catch(() => {});
+            }
+
+            if (promptState.promptMessageId) {
+              await bot.telegram.deleteMessage(chatId, promptState.promptMessageId).catch(() => {});
+            }
+            const matchedLabel = matchedGoalId
+              ? goals.find((g) => g.id === matchedGoalId)?.shortLabel || matchedGoalId
+              : '';
+            await ctx.reply(matchedLabel ? `📝 Saved to ${matchedLabel}.` : '📝 Note saved.');
+            return;
+          } catch (err: any) {
+            const safeErr = scrubError(err?.message || String(err));
+            console.error('[Check-In] Zero-LLM note save error:', safeErr);
+            await ctx.reply(`Failed to save check-in note: ${safeErr}`);
+            return;
+          }
+        }
+      }
+    }
+
     try {
       console.log(`\n--- NEW MESSAGE (chat ${chatId}): ${userText} ---`);
       await ctx.sendChatAction('typing');
@@ -1246,6 +1678,7 @@ export function createKairosBot(deps: CreateKairosBotDeps): KairosBotHandle {
   return {
     bot,
     deliverMorningBriefingToChat,
+    deliverEveningCheckinToChat,
     deliverUserProfileProposalToChat,
     deliverDropzoneProposalToChat,
     syncResolvedPendingActionOnTelegram,

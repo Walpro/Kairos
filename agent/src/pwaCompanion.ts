@@ -6,6 +6,20 @@ import {
   readBackupStatus,
   runMorningBriefing,
 } from './briefing';
+import {
+  EVENING_CHECKIN_LAST_DATE_KV_KEY,
+  appendLoopFeedback,
+  buildDailyCheckinState,
+  formatLocalHm,
+  getTodayCalendarSummarySafely,
+  parseLoopPulse,
+  readVaultGoalsMarkdown,
+  saveDailyCheckin,
+  saveVaultGoalsMarkdown,
+  type CheckinItemUpdate,
+  type LoopPulse,
+  type MilestoneDeltaUpdate,
+} from './checkin';
 import type { ActionSurface, KairosDb, PendingActionRow } from './db';
 import { LOCAL_FALLBACK_CHAT_ID, type DeliveryRouter } from './delivery';
 import {
@@ -19,9 +33,10 @@ import {
   type DropzoneDecision,
   type DropzoneExtractInput,
 } from './dropzone';
+import { isValidYmd } from './google';
 import { runAgentTurn, stripSpoofedReceipts, type CalendarModeHint } from './runtime';
 import type { RuntimeSupervisor } from './runtimeSupervisor';
-import { formatLocalDateTime } from './tools';
+import { formatLocalDateTime, formatLocalYmd } from './tools';
 import { readOpenInboxItems } from './tools/vaultTools';
 import {
   commitUserProfileDecision,
@@ -1083,12 +1098,26 @@ export function createPwaCompanionHandler(
         return;
       }
       const backup = readBackupStatus(cfg.vaultDir, now);
-      let openInboxCount = 0;
+      let openInboxItems: string[] = [];
       try {
-        openInboxCount = readOpenInboxItems(cfg.vaultDir).length;
+        openInboxItems = readOpenInboxItems(cfg.vaultDir);
       } catch {
-        openInboxCount = 0;
+        openInboxItems = [];
       }
+      const openInboxCount = openInboxItems.length;
+      const todayYmd = formatLocalYmd(now, cfg.timezone);
+      const calendarSummary = await getTodayCalendarSummarySafely(
+        deps.supervisor.calendarProxy,
+        cfg.timezone,
+        now
+      );
+      const checkinState = buildDailyCheckinState({
+        vaultDir: cfg.vaultDir,
+        todayYmd,
+        timezone: cfg.timezone,
+        calendarSummary,
+        openInboxItems,
+      });
       deps.sendJson(res, 200, {
         ok: true,
         latest: readLatestBriefingSnapshot(deps.db, (e) => deps.scrubError(e)),
@@ -1096,6 +1125,10 @@ export function createPwaCompanionHandler(
         openInboxCount,
         pendingRemindersCount: deps.db.listPendingReminders().length,
         backupLine: formatBackupStatusLine(backup),
+        todayGoals: {
+          relevantItems: checkinState.relevantItems,
+          momentumSummary: checkinState.momentumSummary,
+        },
       });
       return;
     }
@@ -1168,6 +1201,324 @@ export function createPwaCompanionHandler(
         return;
       }
       deps.sendJson(res, 200, { ok: true, runId, feedback });
+      return;
+    }
+
+    // 4b. Closed-Loop Daily Check-In (Checklist + Comments + Rolling Momentum)
+    if (reqPath === '/api/checkin') {
+      const todayYmd = formatLocalYmd(now, cfg.timezone);
+      if (method === 'GET') {
+        const rawDate = (parsedUrl.searchParams.get('date') || '').trim();
+        const selectedDate = rawDate || todayYmd;
+        if (!isValidYmd(selectedDate)) {
+          deps.sendJson(res, 400, {
+            ok: false,
+            error: 'Invalid date parameter (expected YYYY-MM-DD).',
+          });
+          return;
+        }
+        let openInboxItems: string[] = [];
+        try {
+          openInboxItems = readOpenInboxItems(cfg.vaultDir);
+        } catch {
+          openInboxItems = [];
+        }
+        const calendarSummary =
+          selectedDate === todayYmd
+            ? await getTodayCalendarSummarySafely(deps.supervisor.calendarProxy, cfg.timezone, now)
+            : undefined;
+        const state = buildDailyCheckinState({
+          vaultDir: cfg.vaultDir,
+          todayYmd: selectedDate,
+          timezone: cfg.timezone,
+          calendarSummary,
+          openInboxItems,
+        });
+        deps.sendJson(res, 200, {
+          ok: true,
+          todayYmd,
+          selectedDate,
+          eveningCheckinTime: cfg.eveningCheckinTime,
+          ...state,
+        });
+        return;
+      }
+
+      if (method === 'POST') {
+        const body = await parseJsonObjectBody(req, deps.sendJson, res);
+        if (!body) return;
+        const rawDate = typeof body.date === 'string' && body.date.trim() ? body.date.trim() : '';
+        const selectedDate = rawDate || todayYmd;
+        if (!isValidYmd(selectedDate)) {
+          deps.sendJson(res, 400, {
+            ok: false,
+            error: 'Invalid date field (expected YYYY-MM-DD).',
+          });
+          return;
+        }
+
+        const updates: CheckinItemUpdate[] = [];
+        if (body.items !== undefined) {
+          if (!Array.isArray(body.items) || body.items.length > 50) {
+            deps.sendJson(res, 400, {
+              ok: false,
+              error: 'Field "items" must be an array of up to 50 goal updates.',
+            });
+            return;
+          }
+          for (const rawItem of body.items) {
+            if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+              deps.sendJson(res, 400, { ok: false, error: 'Each check-in item must be an object.' });
+              return;
+            }
+            const goalId =
+              typeof rawItem.id === 'string'
+                ? rawItem.id.trim()
+                : typeof rawItem.goal === 'string'
+                  ? rawItem.goal.trim()
+                  : '';
+            if (!goalId || typeof rawItem.done !== 'boolean') {
+              deps.sendJson(res, 400, {
+                ok: false,
+                error: 'Each check-in item requires a non-empty id/goal string and boolean done.',
+              });
+              return;
+            }
+            if (rawItem.comment !== undefined && typeof rawItem.comment !== 'string') {
+              deps.sendJson(res, 400, { ok: false, error: 'Item comment must be a string.' });
+              return;
+            }
+            updates.push({
+              goal: goalId,
+              done: rawItem.done,
+              ...(typeof rawItem.comment === 'string' ? { comment: rawItem.comment } : {}),
+            });
+          }
+        }
+
+        let loopPulse: LoopPulse | '' | undefined;
+        if (body.loopPulse !== undefined) {
+          if (typeof body.loopPulse !== 'string') {
+            deps.sendJson(res, 400, { ok: false, error: 'Field "loopPulse" must be a string.' });
+            return;
+          }
+          const trimmedPulse = body.loopPulse.trim().toLowerCase();
+          if (trimmedPulse === '') {
+            loopPulse = '';
+          } else {
+            const parsedPulse = parseLoopPulse(trimmedPulse);
+            if (!parsedPulse) {
+              deps.sendJson(res, 400, {
+                ok: false,
+                error: 'Invalid loopPulse (expected "smooth", "mvd", "friction", or "").',
+              });
+              return;
+            }
+            loopPulse = parsedPulse;
+          }
+        }
+
+        const milestoneDeltas: MilestoneDeltaUpdate[] = [];
+        if (body.milestoneDelta !== undefined) {
+          if (!body.milestoneDelta || typeof body.milestoneDelta !== 'object' || Array.isArray(body.milestoneDelta)) {
+            deps.sendJson(res, 400, { ok: false, error: 'Field "milestoneDelta" must be an object.' });
+            return;
+          }
+          const msGoal =
+            typeof body.milestoneDelta.id === 'string'
+              ? body.milestoneDelta.id.trim()
+              : typeof body.milestoneDelta.goal === 'string'
+                ? body.milestoneDelta.goal.trim()
+                : '';
+          const msDelta = body.milestoneDelta.delta === -1 ? -1 : body.milestoneDelta.delta === 1 ? 1 : 0;
+          if (!msGoal || msDelta === 0) {
+            deps.sendJson(res, 400, {
+              ok: false,
+              error: 'milestoneDelta requires id/goal string and delta (1 or -1).',
+            });
+            return;
+          }
+          if (body.milestoneDelta.comment !== undefined && typeof body.milestoneDelta.comment !== 'string') {
+            deps.sendJson(res, 400, { ok: false, error: 'milestoneDelta.comment must be a string.' });
+            return;
+          }
+          milestoneDeltas.push({
+            goal: msGoal,
+            delta: msDelta as 1 | -1,
+            ...(typeof body.milestoneDelta.comment === 'string'
+              ? { comment: body.milestoneDelta.comment }
+              : {}),
+          });
+        }
+
+        if (body.eveningNote !== undefined && typeof body.eveningNote !== 'string') {
+          deps.sendJson(res, 400, { ok: false, error: 'Field "eveningNote" must be a string.' });
+          return;
+        }
+        const hasEveningNote = typeof body.eveningNote === 'string';
+        if (
+          updates.length === 0 &&
+          milestoneDeltas.length === 0 &&
+          loopPulse === undefined &&
+          !hasEveningNote
+        ) {
+          deps.sendJson(res, 400, {
+            ok: false,
+            error: 'Provide at least one goal update, milestoneDelta, loopPulse, or eveningNote.',
+          });
+          return;
+        }
+
+        let result;
+        try {
+          result = saveDailyCheckin({
+            vaultDir: cfg.vaultDir,
+            dateYmd: selectedDate,
+            items: updates,
+            milestoneDeltas,
+            loopPulse,
+            eveningNote: hasEveningNote ? String(body.eveningNote) : undefined,
+            updatedHm: formatLocalHm(now, cfg.timezone),
+          });
+        } catch (err) {
+          deps.sendJson(res, 500, {
+            ok: false,
+            error: `Failed saving check-in: ${deps.scrubError(err)}`,
+          });
+          return;
+        }
+
+        if (
+          result.matchedCount === 0 &&
+          result.milestoneUpdatesCount === 0 &&
+          !result.loopPulseUpdated &&
+          !result.eveningNoteUpdated
+        ) {
+          deps.sendJson(res, 400, {
+            ok: false,
+            error: 'No matching goals found in vault/09-Goals/.',
+          });
+          return;
+        }
+
+        const ownerChatId = resolveOwnerChatId();
+        deps.db.recordVerifiedAction({
+          chatId: ownerChatId,
+          surface: 'pwa',
+          toolName: 'saveDailyCheckin',
+          receipt: result.receipt,
+          modelUsed: 'pwa-checklist',
+          createdAtMs: now.getTime(),
+        });
+
+        if (
+          selectedDate === todayYmd &&
+          result.totalRelevant > 0 &&
+          result.completedCount >= result.totalRelevant
+        ) {
+          deps.db.setKv(EVENING_CHECKIN_LAST_DATE_KV_KEY, todayYmd);
+        }
+
+        deps.sendJson(res, 200, {
+          ok: true,
+          todayYmd,
+          selectedDate,
+          eveningCheckinTime: cfg.eveningCheckinTime,
+          receipt: result.receipt,
+          state: result.state,
+        });
+        return;
+      }
+
+      req.resume();
+      deps.sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, POST' });
+      return;
+    }
+
+    // 4c. Goals Markdown Editor (vault/09-Goals/Goals.md) & Habit-Loop UX Feedback
+    if (reqPath === '/api/goals') {
+      if (method === 'GET') {
+        try {
+          const data = readVaultGoalsMarkdown(cfg.vaultDir);
+          deps.sendJson(res, 200, { ok: true, ...data });
+        } catch (err) {
+          deps.sendJson(res, 500, {
+            ok: false,
+            error: `Failed reading Goals.md: ${deps.scrubError(err)}`,
+          });
+        }
+        return;
+      }
+      if (method === 'POST') {
+        const body = await parseJsonObjectBody(req, deps.sendJson, res, 64 * 1024);
+        if (!body) return;
+        if (typeof body.content !== 'string' || !body.content.trim()) {
+          deps.sendJson(res, 400, { ok: false, error: 'Field "content" must be non-empty Markdown text.' });
+          return;
+        }
+        if (body.content.length > 32_000) {
+          deps.sendJson(res, 413, { ok: false, error: 'Goals.md exceeds 32,000 characters.' });
+          return;
+        }
+        try {
+          const saved = saveVaultGoalsMarkdown(cfg.vaultDir, body.content);
+          deps.db.recordVerifiedAction({
+            chatId: resolveOwnerChatId(),
+            surface: 'pwa',
+            toolName: 'saveGoalsMarkdown',
+            receipt: saved.receipt,
+            modelUsed: 'pwa-goals-editor',
+            createdAtMs: now.getTime(),
+          });
+          deps.sendJson(res, 200, { ok: true, ...saved });
+        } catch (err) {
+          deps.sendJson(res, 500, {
+            ok: false,
+            error: `Failed saving Goals.md: ${deps.scrubError(err)}`,
+          });
+        }
+        return;
+      }
+      req.resume();
+      deps.sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, POST' });
+      return;
+    }
+
+    if (reqPath === '/api/loop-feedback') {
+      if (method !== 'POST') {
+        req.resume();
+        deps.sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+        return;
+      }
+      const body = await parseJsonObjectBody(req, deps.sendJson, res);
+      if (!body) return;
+      if (typeof body.text !== 'string' || !body.text.trim()) {
+        deps.sendJson(res, 400, { ok: false, error: 'Field "text" must be non-empty feedback.' });
+        return;
+      }
+      try {
+        const saved = appendLoopFeedback({
+          vaultDir: cfg.vaultDir,
+          dateYmd: formatLocalYmd(now, cfg.timezone),
+          updatedHm: formatLocalHm(now, cfg.timezone),
+          surface: 'pwa',
+          text: body.text,
+        });
+        deps.db.recordVerifiedAction({
+          chatId: resolveOwnerChatId(),
+          surface: 'pwa',
+          toolName: 'saveLoopFeedback',
+          receipt: saved.receipt,
+          modelUsed: 'pwa-feedback',
+          createdAtMs: now.getTime(),
+        });
+        deps.sendJson(res, 200, { ok: true, receipt: saved.receipt });
+      } catch (err) {
+        deps.sendJson(res, 500, {
+          ok: false,
+          error: `Failed saving feedback: ${deps.scrubError(err)}`,
+        });
+      }
       return;
     }
 

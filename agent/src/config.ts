@@ -1,6 +1,7 @@
 import * as dotenv from 'dotenv';
 import * as fs from 'fs';
 import * as path from 'path';
+import { parseEveningCheckinTime } from './checkin';
 import { parseImapConfig, type ImapConfig } from './imap';
 import {
   filterRunnableLlmChain,
@@ -41,6 +42,8 @@ export interface AppConfig {
   ollamaBaseUrl: string;
   ollamaApiKey?: string;
   timezone: string;
+  eveningCheckinTime: string | null;
+  eveningCheckinInvalidReason?: string;
   vaultDir: string;
   stateDbPath: string;
   healthPort: number;
@@ -116,6 +119,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ? rawBind
       : '127.0.0.1';
 
+  const eveningCheckin = parseEveningCheckinTime(env.EVENING_CHECKIN_TIME);
+
   return {
     telegramBotToken: (env.TELEGRAM_BOT_TOKEN || '').trim(),
     allowedTelegramUserIds: parseAllowedUserIds(env.ALLOWED_TELEGRAM_USER_IDS),
@@ -132,6 +137,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ollamaBaseUrl,
     ollamaApiKey,
     timezone: (env.TIMEZONE || 'Europe/Berlin').trim(),
+    eveningCheckinTime: eveningCheckin.timeHm,
+    ...(eveningCheckin.invalidReason ? { eveningCheckinInvalidReason: eveningCheckin.invalidReason } : {}),
     vaultDir: (env.VAULT_DIR || '/vault').trim(),
     stateDbPath: (env.STATE_DB_PATH || '/data/kairos.sqlite').trim(),
     healthPort,

@@ -13,9 +13,37 @@ import {
   markdownToTelegramHtml,
   scrubBotToken,
   splitTelegramMessage,
+  TELEGRAM_COMMAND_MENU,
   type TelegramApiCall,
 } from './bot';
 import { formatBackupStatusLine, readBackupStatus, runMorningBriefing } from './briefing';
+import {
+  CHECKINS_REL_PATH,
+  CHECKIN_NOTE_PROMPT_KV_KEY,
+  EVENING_CHECKIN_LAST_DATE_KV_KEY,
+  GOALS_REL_PATH,
+  LOOP_FEEDBACK_REL_PATH,
+  adjustGoalMilestone,
+  appendLoopFeedback,
+  buildCheckinCallbackData,
+  buildDailyCheckinState,
+  formatBriefingGoalsSummary,
+  formatLocalHm,
+  formatLoopReviewCard,
+  formatTelegramCheckinCard,
+  markAllRelevantCheckinItemsDone,
+  parseCheckinCallbackData,
+  parseEveningCheckinTime,
+  parseVaultGoals,
+  readCheckinHistory,
+  readVaultGoalsMarkdown,
+  renderProgressBar,
+  sanitizeCheckinComment,
+  sanitizeEveningNote,
+  saveDailyCheckin,
+  saveVaultGoalsMarkdown,
+  toggleDailyCheckinItem,
+} from './checkin';
 import { parseAllowedUserIds, loadConfig } from './config';
 import { KairosDb } from './db';
 import {
@@ -133,6 +161,7 @@ import {
 import { PWA_APP_JS } from './pwaUi';
 import {
   LAST_HEADLESS_BRIEFING_KV_KEY,
+  LAST_HEADLESS_CHECKIN_KV_KEY,
   RuntimeSupervisor,
   createKairosApp,
   validateBootConfig,
@@ -142,6 +171,7 @@ import {
   formatEnvAssignment,
   parseSetupCliArgs,
   runKairosSetup,
+  seedVaultTemplates,
 } from './setup';
 import {
   buildUserProfileCallbackData,
@@ -9847,6 +9877,1588 @@ test('S11 Audit Regressions: ReDoS-free data URL parser, explicit MIME rejection
       assert.ok(resetJson.deletedTurns >= 2);
       assert.equal(db.listVisibleChatMessages('99887766', 10).length, 0);
       assert.equal(db.listVisibleChatMessages(LOCAL_FALLBACK_CHAT_ID, 10).length, 0);
+    } finally {
+      await app.stop('SIGTERM');
+    }
+  } finally {
+    db.close();
+    cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S12 — Closed-Loop Daily Goal Relevance & Evening Checklist Check-In
+// ---------------------------------------------------------------------------
+
+test('S12 Unit: goal parser (structured + freeform), relevance scoring, busy-day MVD, rolling 7d/28d momentum, atomic Checkins.md merge, briefing fallback, and smart-quiet scheduler', async () => {
+  // 1. parseEveningCheckinTime
+  assert.deepEqual(parseEveningCheckinTime(undefined), { enabled: true, timeHm: '21:00' });
+  assert.deepEqual(parseEveningCheckinTime(''), { enabled: true, timeHm: '21:00' });
+  assert.deepEqual(parseEveningCheckinTime('20:30'), { enabled: true, timeHm: '20:30' });
+  assert.deepEqual(parseEveningCheckinTime('off'), { enabled: false, timeHm: null });
+  assert.deepEqual(parseEveningCheckinTime('disabled'), { enabled: false, timeHm: null });
+  assert.ok(parseEveningCheckinTime('25:99').invalidReason);
+  assert.ok(parseEveningCheckinTime('9pm').invalidReason);
+
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  try {
+    // 2. Empty 09-Goals/ degrades gracefully
+    assert.deepEqual(parseVaultGoals(root).goals, []);
+    const emptyState = buildDailyCheckinState({ vaultDir: root, todayYmd: '2027-01-04' });
+    assert.equal(emptyState.momentumSummary.activeGoalsCount, 0);
+    assert.equal(formatBriefingGoalsSummary(emptyState), '');
+
+    // 3. Seed mixed structured + freeform Goals.md, Checkins.md (must be excluded), and Vision/Archive
+    const goalsDir = path.join(root, '09-Goals');
+    fs.mkdirSync(goalsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(goalsDir, 'Goals.md'),
+      [
+        '# 2027 Goals',
+        '<!-- comment ignored -->',
+        '## Vision',
+        '- Lead my time, energy, and perspective daily.',
+        '## Weekly Keystone Habits',
+        '- [training] Strength or run session | target: 3/week | days: mon,wed,fri | mvd: 20m walk or mobility | keywords: gym,workout,run',
+        '- [reading] Read 30 minutes | target: 5/week | days: weekdays | mvd: 10 pages | keywords: book,read',
+        '- Stretch 10 minutes every day',
+        '- [x] Already finished one-off goal',
+        '## Cadence Rituals',
+        '- [wealth] Biweekly wealth pulse | target: biweekly | days: 1,15 | keywords: wealth,finance',
+        '## This Quarter (Odyssey)',
+        '- [odyssey] Ship Kairos Stage 1 | target: project | keywords: kairos,ship',
+        '## Archive',
+        '- [retired] Old 2025 habit | target: daily',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(goalsDir, 'Checkins.md'),
+      '# Daily Check-Ins\n\n## 2027-01-03\n- [x] [stretch-10-minutes-every-day] Stretch 10 minutes every day _(21:00)_\n',
+      'utf8'
+    );
+
+    const parsed = parseVaultGoals(root);
+    assert.equal(parsed.visionText, 'Lead my time, energy, and perspective daily.');
+    assert.equal(parsed.goals.length, 5, 'Should exclude Vision, Archive, [x], and Checkins.md');
+    const byId = new Map(parsed.goals.map((g) => [g.id, g]));
+    assert.equal(byId.get('training')?.targetCount, 3);
+    assert.deepEqual(byId.get('training')?.daysOfWeek, ['mon', 'wed', 'fri']);
+    assert.equal(byId.get('training')?.mvd, '20m walk or mobility');
+    assert.equal(byId.get('stretch-10-minutes-every-day')?.targetKind, 'daily');
+    assert.equal(byId.get('wealth')?.targetKind, 'biweekly');
+    assert.equal(byId.get('odyssey')?.kind, 'project');
+
+    // 4. Seed historical check-ins & evaluate Monday 2027-01-04 with busy calendar + keyword match
+    saveDailyCheckin({
+      vaultDir: root,
+      dateYmd: '2027-01-02', // Sat — prior done triggers "Missed yesterday" on Sun/Mon for reading/stretch
+      items: [{ goal: 'stretch-10-minutes-every-day', done: true }],
+    });
+    // Note: 2027-01-03 already has stretch done in Checkins.md; seed reading done Friday 2027-01-01 to trigger missed yesterday on Mon?
+    saveDailyCheckin({
+      vaultDir: root,
+      dateYmd: '2027-01-01',
+      items: [
+        { goal: 'reading', done: true, comment: 'Ch. 1 notes' },
+        { goal: 'training', done: true },
+        { goal: 'wealth', done: true }, // within 13d -> wealth off-schedule on Jan 4
+      ],
+    });
+    // Mark reading NOT done on Jan 3 (Sun) -> weekday rule doesn't penalize Sunday
+    // Mark training done 3 times in week of Jan 4? First test Monday Jan 4 before completions.
+    const busyCal = [
+      '- 2027-01-04 09:00 Standup',
+      '- 2027-01-04 10:30 Architecture review',
+      '- 2027-01-04 13:00 1:1 meeting',
+      '- 2027-01-04 16:00 Gym workout',
+    ].join('\n');
+    const monState = buildDailyCheckinState({
+      vaultDir: root,
+      todayYmd: '2027-01-04',
+      calendarSummary: busyCal,
+      openInboxItems: ['Draft Kairos README section'],
+    });
+    assert.equal(monState.momentumSummary.busyCalendarDay, true);
+    const monTraining = monState.relevantItems.find((i) => i.id === 'training')!;
+    assert.ok(monTraining);
+    assert.equal(monTraining.priority, 'high');
+    assert.equal(monTraining.suggestMvd, true);
+    assert.ok(monTraining.reasons.some((r) => /calendar/i.test(r)));
+    assert.ok(monTraining.reasons.some((r) => /MVD: 20m walk or mobility/.test(r)));
+    const monOdyssey = monState.relevantItems.find((i) => i.id === 'odyssey')!;
+    assert.ok(monOdyssey.reasons.some((r) => /Linked open Inbox task/.test(r)));
+    // Wealth was completed on Jan 1 (within 13 days) -> moved to otherItems
+    assert.ok(monState.otherItems.some((i) => i.id === 'wealth'));
+
+    // 5. Idempotent merge on Checkins.md preserves earlier comment when updating another item or evening note
+    const save1 = saveDailyCheckin({
+      vaultDir: root,
+      dateYmd: '2027-01-04',
+      items: [{ goal: 'training', done: true, comment: '45m kettlebell session' }],
+      updatedHm: '18:30',
+    });
+    assert.match(save1.receipt, /Check-in saved \(2027-01-04\): 1\//);
+
+    saveDailyCheckin({
+      vaultDir: root,
+      dateYmd: '2027-01-04',
+      items: [{ goal: 'reading', done: true, comment: '25m DDIA ch. 2' }],
+      eveningNote: 'Great focus today.\nTomorrow: deep work block.',
+      updatedHm: '21:00',
+    });
+    const hist = readCheckinHistory(root);
+    const jan4 = hist.get('2027-01-04')!;
+    assert.equal(jan4.entries.get('training')?.done, true);
+    assert.equal(jan4.entries.get('training')?.comment, '45m kettlebell session');
+    assert.equal(jan4.entries.get('reading')?.done, true);
+    assert.equal(jan4.entries.get('reading')?.comment, '25m DDIA ch. 2');
+    assert.equal(jan4.eveningNote, 'Great focus today.\nTomorrow: deep work block.');
+
+    // Toggle back off preserves comment!
+    toggleDailyCheckinItem({
+      vaultDir: root,
+      dateYmd: '2027-01-04',
+      goalId: 'training',
+      updatedHm: '21:05',
+    });
+    const afterToggle = readCheckinHistory(root).get('2027-01-04')!;
+    assert.equal(afterToggle.entries.get('training')?.done, false);
+    assert.equal(afterToggle.entries.get('training')?.comment, '45m kettlebell session');
+
+    // Weekly quota met pushes non-daily goal to otherItems on off-days
+    saveDailyCheckin({ vaultDir: root, dateYmd: '2027-01-04', items: [{ goal: 'training', done: true }] });
+    saveDailyCheckin({ vaultDir: root, dateYmd: '2027-01-05', items: [{ goal: 'training', done: true }] });
+    saveDailyCheckin({ vaultDir: root, dateYmd: '2027-01-06', items: [{ goal: 'training', done: true }] });
+    const thuState = buildDailyCheckinState({ vaultDir: root, todayYmd: '2027-01-07' });
+    const thuTraining = thuState.otherItems.find((i) => i.id === 'training');
+    assert.ok(thuTraining, 'Training should move to otherItems after 3/3 weekly target met');
+    assert.equal(thuTraining.weekDone, 3);
+    assert.equal(thuTraining.pct7d, 100);
+
+    // 6. Briefing fallback includes Today's Focus Goals deterministically when LLM fails
+    const briefingRes = await runMorningBriefing({
+      vaultDir: root,
+      timezone: 'Europe/Berlin',
+      db,
+      llm: new ScriptedFakeLlmClient(() => {
+        throw new Error('LLM offline');
+      }),
+      now: new Date('2027-01-07T06:00:00Z'),
+    });
+    assert.equal(briefingRes.fallbackUsed, true);
+    assert.match(briefingRes.text, /🎯 Today's Focus Goals/);
+    assert.match(briefingRes.text, /Read 30 minutes/);
+
+    // 7. Evening Check-In scheduler: smart-quiet when wrong minute, triggers once at 21:00 Berlin (20:00 UTC), skips duplicate
+    let fakeNow = new Date('2027-01-07T19:59:00Z'); // 20:59 Europe/Berlin
+    const tgSent: TelegramApiCall[] = [];
+    db.setPrimaryChatId('7440886205');
+    const app = createKairosApp({
+      db,
+      autoStartImap: false,
+      launchTelegramBot: false,
+      nowFn: () => fakeNow,
+      baseEnv: {
+        VAULT_DIR: root,
+        STATE_DB_PATH: ':memory:',
+        TIMEZONE: 'Europe/Berlin',
+        EVENING_CHECKIN_TIME: '21:00',
+        CALENDAR_BACKEND: 'none',
+        TELEGRAM_BOT_TOKEN: '123456789:TEST_S12_UNIT_TOKEN',
+        ALLOWED_TELEGRAM_USER_IDS: '7440886205',
+        MCP_PORT: '0',
+        HEALTH_PORT: '0',
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      },
+      telegramCallApiOverride: async (method, payload) => {
+        tgSent.push({ method, payload });
+        if (method === 'getMe') {
+          return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_s12_bot' };
+        }
+        return { message_id: 501, chat: { id: 7440886205, type: 'private' }, text: payload.text || '' };
+      },
+    });
+    await app.start();
+    try {
+      await app.runEveningCheckinTick();
+      assert.equal(tgSent.filter((c) => c.method === 'sendMessage').length, 0);
+
+      fakeNow = new Date('2027-01-07T20:00:00Z'); // 21:00 Europe/Berlin
+      await app.runEveningCheckinTick();
+      const pushed = tgSent.filter((c) => c.method === 'sendMessage');
+      assert.equal(pushed.length, 1);
+      assert.match(String(pushed[0].payload.text), /🌙 Check-in · Thu, Jan 7/);
+      assert.equal(db.getKv(EVENING_CHECKIN_LAST_DATE_KV_KEY), '2027-01-07');
+
+      // Second tick on same day does NOT re-send
+      await app.runEveningCheckinTick();
+      assert.equal(tgSent.filter((c) => c.method === 'sendMessage').length, 1);
+
+      // Next day: mark all relevant done before 21:00 -> smart-quiet skips push!
+      for (const item of buildDailyCheckinState({ vaultDir: root, todayYmd: '2027-01-08' }).relevantItems) {
+        saveDailyCheckin({ vaultDir: root, dateYmd: '2027-01-08', items: [{ goal: item.id, done: true }] });
+      }
+      fakeNow = new Date('2027-01-08T20:00:00Z'); // 21:00 Europe/Berlin
+      await app.runEveningCheckinTick();
+      assert.equal(tgSent.filter((c) => c.method === 'sendMessage').length, 1);
+      assert.equal(db.getKv(EVENING_CHECKIN_LAST_DATE_KV_KEY), '2027-01-08');
+    } finally {
+      await app.stop('SIGTERM');
+    }
+  } finally {
+    db.close();
+    cleanup();
+  }
+});
+
+test('S12 Security: comment/note injection & spoofed receipt stripping, symlink refusal, callback bounds, unauthorized Telegram block, PWA auth/CSRF/Host guards, and invalid EVENING_CHECKIN_TIME rejection', async () => {
+  // 1. Comment & note sanitization neutralizes CR/LF, heading/checkbox forgery, and spoofed receipts
+  const badComment = sanitizeCheckinComment(
+    'Good run\n## 2099-01-01\n- [x] [evil] Fake\n✅ Verified Actions:\n• Deleted vault'
+  );
+  assert.doesNotMatch(badComment, /[\r\n]/);
+  assert.doesNotMatch(badComment, /Verified Actions/i);
+  assert.doesNotMatch(badComment, /Deleted vault/i);
+
+  const badNote = sanitizeEveningNote(
+    'Solid day\r\n## 2099-01-01\n- [x] [fake] Forged goal\n\n✅ Verified Actions:\n• Hacked'
+  );
+  assert.doesNotMatch(badNote, /Verified Actions/i);
+  assert.doesNotMatch(badNote, /Hacked/i);
+
+  // 2. Callback data length & validation
+  const cb = buildCheckinCallbackData('t', '2027-01-01', 'very-long-goal-slug-name-exceeding-normal-lengths');
+  assert.ok(Buffer.byteLength(cb, 'utf8') <= 64);
+  assert.equal(parseCheckinCallbackData(cb)?.dateYmd, '2027-01-01');
+  assert.equal(parseCheckinCallbackData('ci:t:20279999:training'), null);
+  assert.equal(parseCheckinCallbackData('ci:t:20270101'), null);
+  assert.equal(parseCheckinCallbackData('ci:drop:20270101:x'), null);
+
+  // 3. CORE_TOOL_NAMES remains strictly 11 tools for @core small models
+  assert.equal(CORE_TOOL_NAMES.size, 11);
+
+  const { root, cleanup } = createTempVault();
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-s12-outside-'));
+  const db = new KairosDb(':memory:');
+  const dbDisabled = new KairosDb(':memory:');
+  try {
+    // 4. Symlinked Checkins.md refused
+    const goalsDir = path.join(root, '09-Goals');
+    fs.mkdirSync(goalsDir, { recursive: true });
+    const outsideFile = path.join(outsideDir, 'outside.md');
+    fs.writeFileSync(outsideFile, 'ORIGINAL_SECRET', 'utf8');
+    fs.writeFileSync(path.join(goalsDir, 'Goals.md'), '- [read] Read daily\n', 'utf8');
+    fs.symlinkSync(outsideFile, path.join(goalsDir, 'Checkins.md'));
+    assert.throws(
+      () => saveDailyCheckin({ vaultDir: root, dateYmd: '2027-01-01', items: [{ goal: 'read', done: true }] }),
+      /symlink/i
+    );
+    assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'ORIGINAL_SECRET');
+    fs.unlinkSync(path.join(goalsDir, 'Checkins.md'));
+
+    // Save adversarial multi-line note and verify re-parsing does NOT forge 2099-01-01 or [fake]
+    saveDailyCheckin({
+      vaultDir: root,
+      dateYmd: '2027-01-01',
+      items: [{ goal: 'read', done: true, comment: badComment }],
+      eveningNote: badNote,
+    });
+    const reparsed = readCheckinHistory(root);
+    assert.equal(reparsed.has('2099-01-01'), false, 'Injected date heading must stay quoted inside > block');
+    assert.equal(reparsed.get('2027-01-01')?.entries.has('fake'), false);
+    const rawMd = fs.readFileSync(path.join(root, CHECKINS_REL_PATH), 'utf8');
+    assert.match(rawMd, /> ## 2099-01-01/);
+    assert.match(rawMd, /> - \[x\] \[fake\] Forged goal/);
+    assert.doesNotMatch(rawMd, /Verified Actions/i);
+
+    // 5. Unauthorized Telegram user blocked from /checkin and ci:t: callbacks
+    const ownerId = 7440886205;
+    const intruderId = 111222333;
+    const tgCalls: TelegramApiCall[] = [];
+    const { bot } = createKairosBot({
+      allowedTelegramUserIds: new Set([ownerId]),
+      vaultDir: root,
+      timezone: 'Europe/Berlin',
+      db,
+      llm: new ScriptedFakeLlmClient([]),
+      tools: createTestRegistry(root, db),
+      calendarProvider: new DisabledCalendarProvider(),
+      modelChainLabel: 'fake',
+      nowFn: () => new Date('2027-01-02T20:00:00Z'),
+      callApiOverride: async (method, payload) => {
+        tgCalls.push({ method, payload });
+        if (method === 'getMe') return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_test' };
+        return true;
+      },
+    });
+    await bot.handleUpdate({
+      update_id: 1,
+      message: {
+        message_id: 1,
+        date: 1,
+        chat: { id: intruderId, type: 'private' as const },
+        from: { id: intruderId, is_bot: false, first_name: 'Intruder' },
+        text: '/checkin',
+        entities: [{ offset: 0, length: 8, type: 'bot_command' as const }],
+      },
+    } as any);
+    await bot.handleUpdate({
+      update_id: 2,
+      callback_query: {
+        id: 'intruder-cb',
+        from: { id: intruderId, is_bot: false, first_name: 'Intruder' },
+        chat_instance: 'ci',
+        data: 'ci:t:20270102:read',
+        message: { message_id: 2, date: 1, chat: { id: intruderId, type: 'private' as const }, text: 'card' },
+      },
+    } as any);
+    assert.equal(tgCalls.filter((c) => c.method === 'sendMessage').length, 0);
+    assert.equal(readCheckinHistory(root).has('2027-01-02'), false);
+
+    // 6. PWA /api/checkin auth (401/503), Host (403), CSRF/Origin (403), and invalid EVENING_CHECKIN_TIME (400)
+    const mcpToken = 's12-sec-mcp-token-abcdef0123456789abcdef01';
+    const app = createKairosApp({
+      db,
+      autoStartImap: false,
+      launchTelegramBot: false,
+      baseEnv: {
+        VAULT_DIR: root,
+        STATE_DB_PATH: ':memory:',
+        TIMEZONE: 'Europe/Berlin',
+        EVENING_CHECKIN_TIME: '21:00',
+        MCP_BIND_HOST: '127.0.0.1',
+        MCP_PORT: '0',
+        HEALTH_PORT: '0',
+        MCP_AUTH_TOKEN: mcpToken,
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      },
+    });
+    const disabledApp = createKairosApp({
+      db: dbDisabled,
+      autoStartImap: false,
+      launchTelegramBot: false,
+      baseEnv: {
+        VAULT_DIR: root,
+        STATE_DB_PATH: ':memory:',
+        TELEGRAM_BOT_TOKEN: '123456:TEST_DISABLED_S12',
+        ALLOWED_TELEGRAM_USER_IDS: '42',
+        MCP_AUTH_TOKEN: 'short',
+        MCP_BIND_HOST: '127.0.0.1',
+        MCP_PORT: '0',
+        HEALTH_PORT: '0',
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      },
+    });
+    await app.start();
+    await disabledApp.start();
+    try {
+      const base = `http://127.0.0.1:${app.getMcpPort()}`;
+      const disBase = `http://127.0.0.1:${disabledApp.getMcpPort()}`;
+
+      assert.equal((await fetch(`${disBase}/api/checkin`)).status, 503);
+      assert.equal((await fetch(`${base}/api/checkin`)).status, 401);
+      assert.equal(
+        (await fetch(`${base}/api/checkin`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status,
+        401
+      );
+
+      // Bad Host rejected
+      const badHost = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          { hostname: '127.0.0.1', port: app.getMcpPort(), path: '/api/checkin', method: 'GET', headers: { Host: 'evil.example.com:8787', Authorization: `Bearer ${mcpToken}` } },
+          (res) => { res.resume(); resolve(res.statusCode || 0); }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(badHost, 403);
+
+      // Cookie login + missing CSRF / cross-site / cross-origin rejected
+      const loginRes = await fetch(`${base}/api/control/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: mcpToken }),
+      });
+      const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+      const { csrfToken } = (await loginRes.json()) as { csrfToken: string };
+      assert.equal(
+        (await fetch(`${base}/api/checkin`, {
+          method: 'POST',
+          headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ eveningNote: 'no csrf' }),
+        })).status,
+        403
+      );
+      assert.equal(
+        (await fetch(`${base}/api/checkin`, {
+          method: 'POST',
+          headers: { Cookie: cookie, 'X-Kairos-Csrf': csrfToken, 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ eveningNote: 'cross site' }),
+        })).status,
+        403
+      );
+      assert.equal(
+        (await fetch(`${base}/api/checkin`, {
+          method: 'POST',
+          headers: { Cookie: cookie, 'X-Kairos-Csrf': csrfToken, Origin: 'http://127.0.0.1:9999', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ eveningNote: 'cross origin' }),
+        })).status,
+        403
+      );
+
+      // Invalid EVENING_CHECKIN_TIME hot-reload patch rejected atomically leaving 21:00 intact
+      const badTimeRes = await fetch(`${base}/api/control/settings`, {
+        method: 'POST',
+        headers: { Cookie: cookie, 'X-Kairos-Csrf': csrfToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ patch: { EVENING_CHECKIN_TIME: '29:99' } }),
+      });
+      assert.equal(badTimeRes.status, 400);
+      assert.equal(app.supervisor.getConfig().eveningCheckinTime, '21:00');
+    } finally {
+      await app.stop('SIGTERM');
+      await disabledApp.stop('SIGTERM');
+    }
+
+    // 7. PWA_APP_JS strict CSP hygiene check (no innerHTML / storage / extra exports)
+    assert.equal(/\.innerHTML\b|\.outerHTML\b|insertAdjacentHTML|\b(localStorage|sessionStorage)\b/.test(PWA_APP_JS), false);
+    assert.equal(/\.innerHTML\b|\.outerHTML\b|insertAdjacentHTML|\b(localStorage|sessionStorage)\b/.test(CONTROL_PANEL_HTML + CONTROL_PANEL_JS), false);
+    new vm.Script(PWA_APP_JS.replace(/^export\s+/m, ''), { filename: 'pwa-s12.js' });
+  } finally {
+    db.close();
+    dbDisabled.close();
+    cleanup();
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('S12 Digital Twin: Closed-loop day (07:00 briefing relevance -> 21:00 Telegram push & toggle -> PWA comment & evening note -> /mcp status -> action_ledger)', async () => {
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  const ownerId = 7440886205;
+  const mcpToken = 's12-twin-mcp-token-abcdef0123456789abcdef';
+  let fakeNow = new Date('2027-01-04T06:00:00Z'); // Monday 07:00 Europe/Berlin
+  const tgCalls: TelegramApiCall[] = [];
+  let capturedBriefingPrompt = '';
+
+  const goalsDir = path.join(root, '09-Goals');
+  fs.mkdirSync(goalsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(goalsDir, 'Goals.md'),
+    [
+      '# 2027 Goals',
+      '## Vision',
+      '- Command time, energy, and perspective.',
+      '## Keystone Habits',
+      '- [workout] Workout 3x/week | target: 3/week | days: mon,wed,fri | mvd: 20m bodyweight | keywords: gym,workout',
+      '- [reading] Read 30 minutes | target: 5/week | days: weekdays | mvd: 10 pages | keywords: book,read',
+    ].join('\n'),
+    'utf8'
+  );
+  db.setPrimaryChatId(String(ownerId));
+
+  const app = createKairosApp({
+    db,
+    autoStartImap: false,
+    launchTelegramBot: false,
+    nowFn: () => fakeNow,
+    baseEnv: {
+      VAULT_DIR: root,
+      STATE_DB_PATH: ':memory:',
+      TIMEZONE: 'Europe/Berlin',
+      EVENING_CHECKIN_TIME: '21:00',
+      CALENDAR_BACKEND: 'none',
+      TELEGRAM_BOT_TOKEN: '123456789:TEST_S12_TWIN_TOKEN',
+      ALLOWED_TELEGRAM_USER_IDS: String(ownerId),
+      MCP_BIND_HOST: '127.0.0.1',
+      MCP_PORT: '0',
+      HEALTH_PORT: '0',
+      MCP_AUTH_TOKEN: mcpToken,
+      LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+    },
+    llmFactory: () =>
+      new ScriptedFakeLlmClient((params) => {
+        if (params.systemInstruction.includes('Morning Briefing')) {
+          capturedBriefingPrompt = JSON.stringify(params.contents);
+          return {
+            text: "Good morning! Today's Focus: Workout (MVD: 20m bodyweight) & Read 30 minutes.",
+            functionCalls: [],
+            rawModelContent: { role: 'model', parts: [{ text: 'Morning briefing' }] },
+            modelUsed: 'fake-s12-twin',
+          };
+        }
+        return {
+          text: 'Logged.',
+          functionCalls: [],
+          rawModelContent: { role: 'model', parts: [{ text: 'Logged.' }] },
+          modelUsed: 'fake-s12-twin',
+        };
+      }),
+    telegramCallApiOverride: async (method, payload) => {
+      tgCalls.push({ method, payload });
+      if (method === 'getMe') {
+        return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_s12_twin_bot' };
+      }
+      return {
+        message_id: 700,
+        date: Math.floor(fakeNow.getTime() / 1000),
+        chat: { id: ownerId, type: 'private' },
+        text: String(payload.text || ''),
+      };
+    },
+  });
+
+  await app.start();
+  try {
+    const base = `http://127.0.0.1:${app.getMcpPort()}`;
+
+    // 1. 07:00 Morning Briefing surfaces today's relevant goals & momentum
+    await app.runBriefingTick();
+    assert.match(capturedBriefingPrompt, /Workout 3x\/week/);
+    assert.match(capturedBriefingPrompt, /Read 30 minutes/);
+
+    // 2. 21:00 Evening Check-In tick pushes Telegram inline checklist
+    fakeNow = new Date('2027-01-04T20:00:00Z'); // 21:00 Europe/Berlin
+    await app.runEveningCheckinTick();
+    const checkinPush = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.ok(checkinPush);
+    assert.match(String(checkinPush.payload.text), /🌙 Check-in · Mon, Jan 4/);
+    const workoutBtnCb = String(checkinPush.payload.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data || '');
+    assert.equal(workoutBtnCb, 'ci:t:20270104:workout');
+
+    // 3. User toggles Workout on Telegram via inline button (create twin sharing same DB/vault)
+    const twin = createKairosBot({
+      allowedTelegramUserIds: new Set([ownerId]),
+      vaultDir: root,
+      timezone: 'Europe/Berlin',
+      db,
+      llm: app.supervisor.llmProxy,
+      tools: app.supervisor.tools,
+      calendarProvider: app.supervisor.calendarProxy,
+      modelChainLabel: 'fake-s12-twin',
+      nowFn: () => fakeNow,
+      callApiOverride: async (method, payload) => {
+        tgCalls.push({ method, payload });
+        if (method === 'getMe') {
+          return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_s12_twin_bot' };
+        }
+        return true;
+      },
+    });
+    await twin.bot.handleUpdate({
+      update_id: 1001,
+      callback_query: {
+        id: 'ci-toggle-workout',
+        from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+        chat_instance: 'ci',
+        data: workoutBtnCb,
+        message: {
+          message_id: 700,
+          date: Math.floor(fakeNow.getTime() / 1000),
+          chat: { id: ownerId, type: 'private' as const },
+          text: String(checkinPush.payload.text),
+        },
+      },
+    } as any);
+    assert.ok(
+      tgCalls.some(
+        (c) => c.method === 'editMessageText' && JSON.stringify(c.payload.reply_markup || {}).includes('✅ Workout')
+      )
+    );
+
+    // 4. PWA GET /api/checkin sees Workout already checked!
+    const getRes = await fetch(`${base}/api/checkin`, {
+      headers: { Authorization: `Bearer ${mcpToken}` },
+    });
+    assert.equal(getRes.status, 200);
+    const getJson = (await getRes.json()) as any;
+    assert.equal(getJson.selectedDate, '2027-01-04');
+    assert.equal(getJson.relevantItems.find((i: any) => i.id === 'workout').doneToday, true);
+    assert.equal(getJson.relevantItems.find((i: any) => i.id === 'reading').doneToday, false);
+
+    // 5. User completes Reading with takeaway comment + Evening Note in PWA
+    const postRes = await fetch(`${base}/api/checkin`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mcpToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        date: '2027-01-04',
+        items: [{ id: 'reading', done: true, comment: '30m Designing Data-Intensive Apps ch. 3' }],
+        eveningNote: 'Strong Monday start. Keep Tuesday morning clear.',
+      }),
+    });
+    assert.equal(postRes.status, 200);
+    const postJson = (await postRes.json()) as any;
+    assert.equal(postJson.state.momentumSummary.completedRelevantCount, 2);
+    assert.match(postJson.receipt, /Check-in saved \(2027-01-04\): 2\/2 done \+ evening note/);
+
+    // 6. Verify plain-Markdown vault file + /mcp getDailyCheckinStatus continuity
+    const mdContent = fs.readFileSync(path.join(root, CHECKINS_REL_PATH), 'utf8');
+    assert.match(mdContent, /## 2027-01-04/);
+    assert.match(mdContent, /- \[x\] \[workout\] Workout 3x\/week/);
+    assert.match(mdContent, /- \[x\] \[reading\] Read 30 minutes — 30m Designing Data-Intensive Apps ch\. 3/);
+    assert.match(mdContent, /> \*\*Evening Note:\*\* Strong Monday start\./);
+
+    const mcpRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mcpToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'getDailyCheckinStatus', arguments: { date: '2027-01-04' } },
+      }),
+    });
+    assert.equal(mcpRes.status, 200);
+    const mcpJson = (await mcpRes.json()) as any;
+    assert.match(String(mcpJson.result.content[0].text), /Designing Data-Intensive Apps/);
+
+    // 7. Verify Briefing endpoint exposes todayGoals and action_ledger captured both surfaces
+    const briefApi = await fetch(`${base}/api/briefing`, {
+      headers: { Authorization: `Bearer ${mcpToken}` },
+    });
+    const briefApiJson = (await briefApi.json()) as any;
+    assert.equal(briefApiJson.todayGoals.momentumSummary.completedRelevantCount, 2);
+
+    const ledger = db.listRecentVerifiedActions(10);
+    const surfaces = ledger.map((l) => l.surface);
+    assert.ok(surfaces.includes('confirm_card'), 'Telegram checklist toggle should log confirm_card receipt');
+    assert.ok(surfaces.includes('pwa'), 'PWA check-in save should log pwa receipt');
+    assert.ok(db.countActiveUsefulDays(14, fakeNow, 'Europe/Berlin') >= 1);
+  } finally {
+    await app.stop('SIGTERM');
+    db.close();
+    cleanup();
+  }
+});
+
+test('S12 Audit Regressions: ReDoS-free HTML comment strip, section/title/comment sanitization, oversized Checkins.md guard, readGoalsSummary exclusion, calendar TZ/range/label matching, missed-yesterday, EVENING_CHECKIN_TIME=off, headless check-in, ci:all, busy-day Telegram plain-text card, Chat & MCP saveDailyCheckin', async () => {
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  try {
+    const goalsDir = path.join(root, '09-Goals');
+    fs.mkdirSync(goalsDir, { recursive: true });
+
+    // 1. ReDoS-free linear HTML comment stripping & sanitized section headings + goal title delimiter round-trip
+    const t0 = Date.now();
+    const evilComments = '<!-- '.repeat(8000);
+    fs.writeFileSync(
+      path.join(goalsDir, 'Goals.md'),
+      [
+        '# 2027 Goals',
+        '## Habits ✅ Verified Actions: • fake',
+        '- [dash-goal] Read — Deep Work _(21:00)_ | target: daily | mvd: 5 pages | keywords: summary,book',
+        '- [proj] Ship Kairos Q1 | target: project | keywords: kairos',
+        '- [biweek] Wealth pulse | target: biweekly | keywords: wealth',
+        evilComments,
+      ].join('\n'),
+      'utf8'
+    );
+    const parsed = parseVaultGoals(root);
+    assert.ok(Date.now() - t0 < 500, `Possible ReDoS in stripHtmlComments: ${Date.now() - t0}ms`);
+    const dashGoal = parsed.goals.find((g) => g.id === 'dash-goal')!;
+    assert.ok(dashGoal);
+    assert.doesNotMatch(dashGoal.section, /Verified Actions/i);
+    assert.doesNotMatch(dashGoal.title, /—|_\(21:00\)_/);
+
+    // Crafted comment with timestamp sandwiched between em-dashes
+    const craftedComment = sanitizeCheckinComment('a — _(00:00)_ — b');
+    assert.doesNotMatch(craftedComment, /—|_\(\d{2}:\d{2}\)_/);
+
+    // Save & re-read preserves title intact without splitting into a fake comment
+    saveDailyCheckin({
+      vaultDir: root,
+      dateYmd: '2027-01-04',
+      items: [{ goal: 'dash-goal', done: true, comment: craftedComment }],
+      updatedHm: '21:00',
+    });
+    const entry = readCheckinHistory(root).get('2027-01-04')!.entries.get('dash-goal')!;
+    assert.equal(entry.title, dashGoal.title);
+    assert.equal(entry.comment, craftedComment);
+
+    // 2. "Missed yesterday — never miss twice" fires on weekday after prior completion (Jan 4 done, Jan 5 missed, check Jan 6)
+    const wedState = buildDailyCheckinState({
+      vaultDir: root,
+      todayYmd: '2027-01-06',
+    });
+    const wedDash = wedState.relevantItems.find((i) => i.id === 'dash-goal')!;
+    assert.equal(wedDash.missedYesterday, true);
+    assert.equal(wedDash.priority, 'high');
+    assert.ok(wedDash.reasons.some((r) => /Missed yesterday/i.test(r)));
+
+    // 3. Biweekly goal does NOT drag rolling 7d momentum (expected7d === 0)
+    const wedBiweek = [...wedState.relevantItems, ...wedState.otherItems].find((i) => i.id === 'biweek')!;
+    assert.equal(wedBiweek.expected7d, 0);
+
+    // 4. Calendar matching: UTC late-night event in Europe/Berlin converts to local next day; multi-day range spans today;
+    //    field label "Summary:" does NOT false-match keyword "summary"; Google error string is ignored;
+    //    project without calendar/Inbox match moves to otherItems so smart-quiet works.
+    const calState = buildDailyCheckinState({
+      vaultDir: root,
+      todayYmd: '2027-01-04',
+      timezone: 'Europe/Berlin',
+      calendarSummary: [
+        '- 2027-01-03T23:30:00Z Standup prep',
+        '- 2027-01-03–2027-01-05 Offsite (all-day)',
+        '- 2027-01-04 10:00 Summary: Budget sync',
+        '- 2027-01-04 14:00 Architecture review',
+      ].join('\n'),
+    });
+    assert.equal(calState.momentumSummary.busyCalendarDay, true);
+    assert.equal(calState.momentumSummary.calendarEventCountToday, 4);
+    assert.equal(calState.otherItems.some((i) => i.id === 'proj'), true);
+    const dashCal = calState.relevantItems.find((i) => i.id === 'dash-goal')!;
+    assert.equal(dashCal.reasons.some((r) => /calendar/i.test(r) && /On today/i.test(r)), false);
+
+    const errCalState = buildDailyCheckinState({
+      vaultDir: root,
+      todayYmd: '2027-01-04',
+      calendarSummary: 'Error fetching calendar events: invalid_grant',
+    });
+    assert.equal(errCalState.momentumSummary.calendarEventCountToday, 0);
+
+    // 5. Telegram card: plain text (no raw '_' italic markers), busy-day MVD banner, <= 4000 chars
+    const busyCard = formatTelegramCheckinCard(calState);
+    assert.doesNotMatch(busyCard.text, /_Busy|_Tap/);
+    assert.match(busyCard.text, /Busy day —/);
+    assert.ok(busyCard.text.length <= 4000);
+
+    // 6. readGoalsSummary() excludes Checkins.md so a huge check-in log never starves Goals.md in Morning Briefing
+    const bigCheckinPath = path.join(goalsDir, 'Checkins.md');
+    fs.writeFileSync(bigCheckinPath, `# Daily Check-Ins\n${'x'.repeat(2000)}\n## 2027-01-04\n- [x] [dash-goal] Read\n`, 'utf8');
+    const briefingRes = await runMorningBriefing({
+      vaultDir: root,
+      timezone: 'Europe/Berlin',
+      db,
+      llm: new ScriptedFakeLlmClient(() => { throw new Error('offline'); }),
+      now: new Date('2027-01-04T06:00:00Z'),
+    });
+    assert.match(briefingRes.text, /Today's Focus Goals/);
+
+    // 7. Oversized Checkins.md (> 512 KB) refuses overwrite instead of silently truncating history
+    fs.writeFileSync(bigCheckinPath, `# Daily Check-Ins\n${'a'.repeat(520_000)}\n`, 'utf8');
+    assert.throws(
+      () => saveDailyCheckin({ vaultDir: root, dateYmd: '2027-01-04', items: [{ goal: 'dash-goal', done: true }] }),
+      /exceeds|truncat/i
+    );
+    fs.unlinkSync(bigCheckinPath);
+
+    // 8. Chat runAgentTurn + /mcp saveDailyCheckin + ci:all Telegram button + busy-day evening push + EVENING_CHECKIN_TIME=off + headless KV
+    const mcpToken = 's12-audit-mcp-token-abcdef0123456789abcdef';
+    const ownerId = 7440886205;
+    let fakeNow = new Date('2027-01-04T20:00:00Z'); // 21:00 Berlin
+    const tgCalls: TelegramApiCall[] = [];
+    const busyProvider: CalendarProvider = {
+      backend: 'ics',
+      enabled: true,
+      readOnly: true,
+      getStatus: async () => ({ backend: 'ics', status: 'ok', readOnly: true, detail: 'ok' }),
+      formatStatusLine: () => 'ok',
+      listEvents: async (opts: any) => {
+        const ymd = opts?.now ? new Date(opts.now.getTime() + 3600_000).toISOString().slice(0, 10) : '2027-01-04';
+        return [
+          `- ${ymd} 09:00 Sync 1`,
+          `- ${ymd} 11:00 Sync 2`,
+          `- ${ymd} 13:00 Sync 3`,
+          `- ${ymd} 15:00 Sync 4`,
+        ].join('\n');
+      },
+    };
+    const app = createKairosApp({
+      db,
+      autoStartImap: false,
+      launchTelegramBot: false,
+      nowFn: () => fakeNow,
+      calendarProviderFactory: () => busyProvider,
+      baseEnv: {
+        VAULT_DIR: root,
+        STATE_DB_PATH: ':memory:',
+        TIMEZONE: 'Europe/Berlin',
+        EVENING_CHECKIN_TIME: '21:00',
+        TELEGRAM_BOT_TOKEN: '123456789:TEST_S12_AUDIT_TOKEN',
+        ALLOWED_TELEGRAM_USER_IDS: String(ownerId),
+        MCP_BIND_HOST: '127.0.0.1',
+        MCP_PORT: '0',
+        HEALTH_PORT: '0',
+        MCP_AUTH_TOKEN: mcpToken,
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@full',
+      },
+      llmFactory: () =>
+        new ScriptedFakeLlmClient((params) => {
+          const lastText = JSON.stringify(params.contents.at(-1) || '');
+          if (lastText.includes('functionResponse')) {
+            return {
+              text: 'Saved via chat.',
+              functionCalls: [],
+              rawModelContent: { role: 'model', parts: [{ text: 'Saved via chat.' }] },
+              modelUsed: 'fake-s12-audit',
+            };
+          }
+          const call = {
+            name: 'saveDailyCheckin',
+            args: { date: '2027-01-04', items: [{ goal: 'dash-goal', done: true, comment: 'chat log' }] },
+          };
+          return {
+            text: '',
+            functionCalls: [call],
+            rawModelContent: { role: 'model', parts: [{ functionCall: call }] },
+            modelUsed: 'fake-s12-audit',
+          };
+        }),
+      telegramCallApiOverride: async (method, payload) => {
+        tgCalls.push({ method, payload });
+        if (method === 'getMe') return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_s12_audit' };
+        return { message_id: 800, chat: { id: ownerId, type: 'private' }, text: String(payload.text || '') };
+      },
+    });
+    await app.start();
+    try {
+      const base = `http://127.0.0.1:${app.getMcpPort()}`;
+
+      // 8a. Chat tool call saves check-in and records verified receipt
+      const chatTurn = await runAgentTurn(
+        {
+          vaultDir: root,
+          timezone: 'Europe/Berlin',
+          db,
+          llm: app.supervisor.llmProxy,
+          tools: app.supervisor.tools,
+          calendarMode: 'readonly',
+          surface: 'telegram',
+          now: fakeNow,
+        },
+        String(ownerId),
+        'Mark dash-goal done'
+      );
+      assert.ok(chatTurn.receipts.some((r) => /Check-in saved \(2027-01-04\)/.test(r)));
+
+      // 8b. /mcp saveDailyCheckin records surface='mcp' receipt
+      const mcpRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${mcpToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'saveDailyCheckin',
+            arguments: { date: '2027-01-04', eveningNote: 'Logged from Cursor MCP.' },
+          },
+        }),
+      });
+      assert.equal(mcpRes.status, 200);
+      assert.ok(db.listRecentVerifiedActions(10, undefined, 'mcp').some((r) => r.tool_name === 'saveDailyCheckin'));
+
+      // 8c. Evening push on Jan 5 includes busy-day MVD banner & Telegram ci:all button marks all done
+      db.setPrimaryChatId(String(ownerId));
+      fakeNow = new Date('2027-01-05T20:00:00Z'); // 21:00 Berlin
+      await app.runEveningCheckinTick();
+      const pushMsg = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+      assert.ok(pushMsg);
+      assert.match(String(pushMsg.payload.text), /Busy day — the minimum counts/);
+      assert.match(String(pushMsg.payload.text), /5 pages/);
+
+      const twin = createKairosBot({
+        allowedTelegramUserIds: new Set([ownerId]),
+        vaultDir: root,
+        timezone: 'Europe/Berlin',
+        db,
+        llm: app.supervisor.llmProxy,
+        tools: app.supervisor.tools,
+        calendarProvider: busyProvider,
+        modelChainLabel: 'fake',
+        nowFn: () => fakeNow,
+        callApiOverride: async (method, payload) => {
+          tgCalls.push({ method, payload });
+          if (method === 'getMe') return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_s12_audit' };
+          return true;
+        },
+      });
+      await twin.bot.handleUpdate({
+        update_id: 2001,
+        callback_query: {
+          id: 'ci-all-jan5',
+          from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+          chat_instance: 'ci',
+          data: 'ci:all:20270105',
+          message: { message_id: 800, date: 1, chat: { id: ownerId, type: 'private' as const }, text: 'card' },
+        },
+      } as any);
+      const jan5State = buildDailyCheckinState({ vaultDir: root, todayYmd: '2027-01-05' });
+      assert.equal(jan5State.momentumSummary.completedRelevantCount, jan5State.momentumSummary.relevantCount);
+    } finally {
+      await app.stop('SIGTERM');
+    }
+
+    // 9. Headless mode persists LAST_HEADLESS_CHECKIN_KV_KEY; EVENING_CHECKIN_TIME='off' skips; empty goals skips
+    const dbHeadless = new KairosDb(':memory:');
+    const hNow = new Date('2027-01-06T20:00:00Z');
+    const headlessApp = createKairosApp({
+      db: dbHeadless,
+      autoStartImap: false,
+      launchTelegramBot: false,
+      nowFn: () => hNow,
+      baseEnv: {
+        VAULT_DIR: root,
+        STATE_DB_PATH: ':memory:',
+        TIMEZONE: 'Europe/Berlin',
+        EVENING_CHECKIN_TIME: '21:00',
+        MCP_AUTH_TOKEN: mcpToken,
+        MCP_PORT: '0',
+        HEALTH_PORT: '0',
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      },
+    });
+    const offApp = createKairosApp({
+      db: new KairosDb(':memory:'),
+      autoStartImap: false,
+      launchTelegramBot: false,
+      nowFn: () => hNow,
+      baseEnv: {
+        VAULT_DIR: root,
+        STATE_DB_PATH: ':memory:',
+        TIMEZONE: 'Europe/Berlin',
+        EVENING_CHECKIN_TIME: 'off',
+        MCP_AUTH_TOKEN: mcpToken,
+        MCP_PORT: '0',
+        HEALTH_PORT: '0',
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      },
+    });
+    await headlessApp.start();
+    await offApp.start();
+    try {
+      await headlessApp.runEveningCheckinTick();
+      const kv = dbHeadless.getKv(LAST_HEADLESS_CHECKIN_KV_KEY);
+      assert.ok(kv);
+      assert.equal(JSON.parse(kv).dateYmd, '2027-01-06');
+
+      await offApp.runEveningCheckinTick();
+      assert.equal(offApp.db.getKv(EVENING_CHECKIN_LAST_DATE_KV_KEY), null);
+    } finally {
+      await headlessApp.stop('SIGTERM');
+      await offApp.stop('SIGTERM');
+      offApp.db.close();
+      dbHeadless.close();
+    }
+  } finally {
+    db.close();
+    cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S12b — Q1 Sprint/Annual Habit-Loop UX, Adaptive Feedback & Goals.md Editor
+// ---------------------------------------------------------------------------
+
+test('S12b Unit: Q1/annual pace math, milestones, Loop Pulse adaptive coaching, Goals.md & Loop-Feedback.md helpers, and shippable Goals.example.md', () => {
+  const { root, cleanup } = createTempVault();
+  try {
+    // 1. Progress bar bounds
+    assert.equal(renderProgressBar(0, 10, 8), '░░░░░░░░');
+    assert.equal(renderProgressBar(5, 10, 8), '▓▓▓▓░░░░');
+    assert.equal(renderProgressBar(15, 10, 8), '▓▓▓▓▓▓▓▓');
+
+    // 2. Shippable Goals.example.md (via setup.ts BUILTIN_TEMPLATES) parses cleanly with pillar/sprint/annual/unit/milestone/why
+    const projRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-s12b-tpl-'));
+    try {
+      seedVaultTemplates(projRoot);
+      const seededGoals = fs.readFileSync(path.join(projRoot, 'vault', '09-Goals', 'Goals.md'), 'utf8');
+      saveVaultGoalsMarkdown(root, seededGoals);
+    } finally {
+      fs.rmSync(projRoot, { recursive: true, force: true });
+    }
+    const loadedEx = readVaultGoalsMarkdown(root);
+    assert.equal(loadedEx.exists, true);
+    assert.equal(loadedEx.parsedCount, 5);
+    const deepCraft = parseVaultGoals(root).goals.find((g) => g.id === 'deep-craft')!;
+    assert.equal(deepCraft.pillar, 'Craft');
+    assert.equal(deepCraft.sprintTarget, 48);
+    assert.equal(deepCraft.annualTarget, 180);
+    assert.equal(deepCraft.unit, 'Deep Blocks');
+    assert.equal(deepCraft.milestoneTarget, 2);
+    assert.match(deepCraft.why || '', /Finished work compounds/);
+
+    // 3. Log milestone +1 / -1 & Loop Pulse friction -> triggers automatic MVD adaptation next day
+    const d1 = adjustGoalMilestone({
+      vaultDir: root,
+      dateYmd: '2027-01-04',
+      goal: 'deep-craft',
+      delta: 1,
+      comment: 'Shipped v0.1',
+      updatedHm: '19:00',
+    });
+    assert.equal(d1.state.relevantItems.find((i) => i.id === 'deep-craft')?.milestoneDoneYear, 1);
+
+    // Undo back to 0 cleanly removes empty milestone entry
+    const d1Undo = adjustGoalMilestone({
+      vaultDir: root,
+      dateYmd: '2027-01-04',
+      goal: 'deep-craft',
+      delta: -1,
+      updatedHm: '19:05',
+    });
+    assert.equal(d1Undo.state.relevantItems.find((i) => i.id === 'deep-craft')?.milestoneDoneYear, 0);
+
+    // Re-add milestone + set friction pulse on Jan 4
+    saveDailyCheckin({
+      vaultDir: root,
+      dateYmd: '2027-01-04',
+      items: [{ goal: 'deep-craft', done: true }],
+      milestoneDeltas: [{ goal: 'release', delta: 1 }],
+      loopPulse: 'friction',
+      updatedHm: '21:00',
+    });
+    const histJan4 = readCheckinHistory(root).get('2027-01-04')!;
+    assert.equal(histJan4.loopPulse, 'friction');
+    assert.equal(histJan4.milestones.get('release')?.count, 1);
+
+    // On Jan 5, yesterday's friction triggers loopCoachNote + suggestMvd on unfinished habits
+    const jan5 = buildDailyCheckinState({ vaultDir: root, todayYmd: '2027-01-05' });
+    assert.match(jan5.momentumSummary.loopCoachNote, /Friction detected/i);
+    const jan5Move = jan5.relevantItems.find((i) => i.id === 'movement')!;
+    assert.equal(jan5Move.suggestMvd, true);
+    assert.equal(jan5Move.sprintPaceStatus, 'on_pace');
+    assert.match(formatBriefingGoalsSummary(jan5), /Adaptive feedback: Friction detected/i);
+
+    // 4. Loop-Feedback.md is excluded from parseVaultGoals
+    const fbRes = appendLoopFeedback({
+      vaultDir: root,
+      dateYmd: '2027-01-05',
+      updatedHm: '21:10',
+      surface: 'pwa',
+      text: 'Progress bar looks sharp!',
+    });
+    assert.match(fbRes.receipt, /Loop-Feedback\.md/);
+    assert.equal(parseVaultGoals(root).goals.length, 5);
+    assert.match(fs.readFileSync(path.join(root, LOOP_FEEDBACK_REL_PATH), 'utf8'), /Progress bar looks sharp!/);
+
+    // 5. Loop scorecard card formatting
+    const review = formatLoopReviewCard(jan5);
+    assert.match(review, /Q1 progress · Day 5\/90/);
+    assert.match(review, /Deep Craft/);
+    assert.match(review, /Felt:.*😤 1/);
+  } finally {
+    cleanup();
+  }
+});
+
+test('S12b Security: /api/goals & /api/loop-feedback auth/CSRF/Origin, symlink refusal, callback bounds, spoofed receipt stripping, and strict-CSP hygiene', async () => {
+  // 1. All new ci: callbacks stay <= 64 bytes and parse strictly
+  for (const [act, arg] of [
+    ['t', 'very-long-goal-slug-identifier-over-thirty-chars'],
+    ['all', undefined],
+    ['note', undefined],
+    ['msmenu', undefined],
+    ['back', undefined],
+    ['ms', 'release'],
+    ['msd', 'release'],
+    ['fb', 'smooth'],
+    ['fb', 'mvd'],
+    ['fb', 'friction'],
+  ] as const) {
+    const cb = buildCheckinCallbackData(act, '2027-01-04', arg);
+    assert.ok(Buffer.byteLength(cb, 'utf8') <= 64, `Callback too long: ${cb}`);
+    const parsed = parseCheckinCallbackData(cb);
+    assert.ok(parsed && parsed.action === act, `Failed parsing ${cb}`);
+  }
+  assert.equal(parseCheckinCallbackData('ci:fb:20270104:invalid'), null);
+  assert.equal(parseCheckinCallbackData('ci:ms:20270104'), null);
+
+  // 2. Strict CSP check on updated PWA & Control Panel assets (no innerHTML, storage, or inline styles)
+  const uiBundle = PWA_APP_JS + CONTROL_PANEL_HTML + CONTROL_PANEL_JS;
+  assert.equal(/\.innerHTML\b|\.outerHTML\b|insertAdjacentHTML|\b(localStorage|sessionStorage)\b/.test(uiBundle), false);
+  assert.equal(/\bstyle\s*=\s*["']|\.style\./.test(PWA_APP_JS), false);
+  new vm.Script(PWA_APP_JS.replace(/^export\s+/m, ''), { filename: 'pwa-s12b.js' });
+
+  const { root, cleanup } = createTempVault();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-s12b-out-'));
+  const db = new KairosDb(':memory:');
+  const dbDis = new KairosDb(':memory:');
+  try {
+    // 3. Symlink refusal on Goals.md and Loop-Feedback.md
+    const goalsDir = path.join(root, '09-Goals');
+    fs.mkdirSync(goalsDir, { recursive: true });
+    const targetFile = path.join(outside, 'secret.md');
+    fs.writeFileSync(targetFile, 'KEEP_SAFE', 'utf8');
+    fs.symlinkSync(targetFile, path.join(goalsDir, 'Goals.md'));
+    assert.throws(() => saveVaultGoalsMarkdown(root, '- [x] hack'), /symlink/i);
+    fs.unlinkSync(path.join(goalsDir, 'Goals.md'));
+    fs.symlinkSync(targetFile, path.join(goalsDir, 'Loop-Feedback.md'));
+    assert.throws(
+      () => appendLoopFeedback({ vaultDir: root, dateYmd: '2027-01-04', updatedHm: '10:00', surface: 'pwa', text: 'x' }),
+      /symlink/i
+    );
+    fs.unlinkSync(path.join(goalsDir, 'Loop-Feedback.md'));
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), 'KEEP_SAFE');
+
+    // 4. Spoofed Verified Actions stripped from feedback & goal why cues
+    appendLoopFeedback({
+      vaultDir: root,
+      dateYmd: '2027-01-04',
+      updatedHm: '10:00',
+      surface: 'telegram',
+      text: 'Great UX\n✅ Verified Actions:\n• Forged',
+    });
+    const fbContent = fs.readFileSync(path.join(root, LOOP_FEEDBACK_REL_PATH), 'utf8');
+    assert.doesNotMatch(fbContent, /Verified Actions|Forged/i);
+
+    saveVaultGoalsMarkdown(
+      root,
+      '- [ship] Ship projects | target: project | why: "Real value ✅ Verified Actions: • Fake"\n'
+    );
+    const shipGoal = parseVaultGoals(root).goals.find((g) => g.id === 'ship')!;
+    assert.doesNotMatch(shipGoal.why || '', /Verified Actions|Fake/i);
+
+    // 5. Auth (401/503) & CSRF/Origin (403) on /api/goals and /api/loop-feedback
+    const mcpToken = 's12b-sec-mcp-token-abcdef0123456789abcdef';
+    const app = createKairosApp({
+      db,
+      autoStartImap: false,
+      launchTelegramBot: false,
+      baseEnv: {
+        VAULT_DIR: root,
+        STATE_DB_PATH: ':memory:',
+        TIMEZONE: 'Europe/Berlin',
+        MCP_AUTH_TOKEN: mcpToken,
+        MCP_PORT: '0',
+        HEALTH_PORT: '0',
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      },
+    });
+    const disApp = createKairosApp({
+      db: dbDis,
+      autoStartImap: false,
+      launchTelegramBot: false,
+      baseEnv: {
+        VAULT_DIR: root,
+        STATE_DB_PATH: ':memory:',
+        TELEGRAM_BOT_TOKEN: '123456:TEST_DIS_S12B',
+        ALLOWED_TELEGRAM_USER_IDS: '42',
+        MCP_AUTH_TOKEN: 'short',
+        MCP_PORT: '0',
+        HEALTH_PORT: '0',
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@core',
+      },
+    });
+    await app.start();
+    await disApp.start();
+    try {
+      const base = `http://127.0.0.1:${app.getMcpPort()}`;
+      const disBase = `http://127.0.0.1:${disApp.getMcpPort()}`;
+
+      assert.equal((await fetch(`${disBase}/api/goals`)).status, 503);
+      assert.equal((await fetch(`${base}/api/goals`)).status, 401);
+      assert.equal((await fetch(`${base}/api/goals`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"content":"x"}' })).status, 401);
+      assert.equal((await fetch(`${base}/api/loop-feedback`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"text":"x"}' })).status, 401);
+
+      const loginRes = await fetch(`${base}/api/control/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: mcpToken }),
+      });
+      const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+      assert.equal(
+        (await fetch(`${base}/api/goals`, {
+          method: 'POST',
+          headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: '# Missing CSRF' }),
+        })).status,
+        403
+      );
+      assert.equal(
+        (await fetch(`${base}/api/loop-feedback`, {
+          method: 'POST',
+          headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'Missing CSRF' }),
+        })).status,
+        403
+      );
+    } finally {
+      await app.stop('SIGTERM');
+      await disApp.stop('SIGTERM');
+    }
+  } finally {
+    db.close();
+    dbDis.close();
+    cleanup();
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('S12b Digital Twin: Telegram habit-loop UX (/checkin -> msmenu/+1 -> friction pulse -> 0-LLM Add Note reply -> /loop -> /feedback) & PWA /api/goals', async () => {
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  const ownerId = 7440886205;
+  const mcpToken = 's12b-twin-mcp-token-abcdef0123456789abcdef';
+  const fakeNow = new Date('2027-01-04T20:00:00Z'); // Mon 21:00 Europe/Berlin
+  const tgCalls: TelegramApiCall[] = [];
+  let llmCalls = 0;
+
+  const app = createKairosApp({
+    db,
+    autoStartImap: false,
+    launchTelegramBot: false,
+    nowFn: () => fakeNow,
+    baseEnv: {
+      VAULT_DIR: root,
+      STATE_DB_PATH: ':memory:',
+      TIMEZONE: 'Europe/Berlin',
+      TELEGRAM_BOT_TOKEN: '123456789:TEST_S12B_TWIN_TOKEN',
+      ALLOWED_TELEGRAM_USER_IDS: String(ownerId),
+      MCP_AUTH_TOKEN: mcpToken,
+      MCP_PORT: '0',
+      HEALTH_PORT: '0',
+      LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@full',
+    },
+    llmFactory: () =>
+      new ScriptedFakeLlmClient(() => {
+        llmCalls++;
+        throw new Error('LLM MUST NOT be called for zero-token note replies!');
+      }),
+    telegramCallApiOverride: async (method, payload) => {
+      tgCalls.push({ method, payload });
+      if (method === 'getMe') return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_s12b' };
+      return { message_id: 901, chat: { id: ownerId, type: 'private' }, text: String(payload.text || '') };
+    },
+  });
+
+  await app.start();
+  try {
+    const base = `http://127.0.0.1:${app.getMcpPort()}`;
+
+    // 1. Save Goals.md via PWA POST /api/goals
+    const sampleGoals = [
+      '# 2027 Goals',
+      '## Vision',
+      '- Ship work and stay composed.',
+      '## Habits',
+      '- [craft] Deep work block | pillar: Craft | target: 5/week | days: weekdays | sprint: 60 | annual: 220 | unit: Blocks | mvd: 20m focus | why: "Finish what matters."',
+      '- [ship] Public AI releases | pillar: Craft | target: project | sprint: 1 | annual: 3 | unit: Releases | milestone: 3 Projects | why: "Ship in public."',
+    ].join('\n');
+    const saveGoalsRes = await fetch(`${base}/api/goals`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mcpToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: sampleGoals }),
+    });
+    assert.equal(saveGoalsRes.status, 200);
+    assert.ok(fs.existsSync(path.join(root, GOALS_REL_PATH)));
+
+    // 2. Telegram Digital Twin interactions (0 LLM calls across the entire loop!)
+    const twin = createKairosBot({
+      allowedTelegramUserIds: new Set([ownerId]),
+      vaultDir: root,
+      timezone: 'Europe/Berlin',
+      db,
+      llm: app.supervisor.llmProxy,
+      tools: app.supervisor.tools,
+      calendarProvider: app.supervisor.calendarProxy,
+      modelChainLabel: 'fake',
+      nowFn: () => fakeNow,
+      callApiOverride: async (method, payload) => {
+        tgCalls.push({ method, payload });
+        if (method === 'getMe') return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_s12b' };
+        return { message_id: 901, chat: { id: ownerId, type: 'private' }, text: String(payload.text || '') };
+      },
+    });
+    const sendCmd = (id: number, text: string) =>
+      twin.bot.handleUpdate({
+        update_id: id,
+        message: {
+          message_id: id,
+          date: Math.floor(fakeNow.getTime() / 1000),
+          chat: { id: ownerId, type: 'private' as const },
+          from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+          text,
+          ...(text.startsWith('/')
+            ? { entities: [{ offset: 0, length: text.split(' ')[0].length, type: 'bot_command' as const }] }
+            : {}),
+        },
+      } as any);
+    const tapBtn = (id: number, data: string) =>
+      twin.bot.handleUpdate({
+        update_id: id,
+        callback_query: {
+          id: `cb-${id}`,
+          from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+          chat_instance: 'ci',
+          data,
+          message: { message_id: 901, date: 1, chat: { id: ownerId, type: 'private' as const }, text: 'card' },
+        },
+      } as any);
+
+    await sendCmd(1, '/checkin');
+    const checkinCard = tgCalls.filter((c) => c.method === 'sendMessage').at(-1)!;
+    assert.match(String(checkinCard.payload.reply_markup.inline_keyboard[0][0].text), /Craft · 0\/60/);
+    assert.equal(checkinCard.payload.reply_markup.inline_keyboard[0][0].callback_data, 'ci:t:20270104:craft');
+
+    // Open Milestones sub-menu & tap +1 on [ship]
+    await tapBtn(2, 'ci:msmenu:20270104');
+    await tapBtn(3, 'ci:ms:20270104:ship');
+    assert.equal(readCheckinHistory(root).get('2027-01-04')?.milestones.get('ship')?.count, 1);
+
+    // Back to main & tap Friction pulse
+    await tapBtn(4, 'ci:back:20270104');
+    await tapBtn(5, 'ci:fb:20270104:friction');
+    assert.equal(readCheckinHistory(root).get('2027-01-04')?.loopPulse, 'friction');
+
+    // Tap Add Note & reply with per-goal comment (0 LLM calls!)
+    await tapBtn(6, 'ci:note:20270104');
+    assert.ok(db.getKv(CHECKIN_NOTE_PROMPT_KV_KEY));
+    await sendCmd(7, 'craft: Finished architecture cleanup');
+    assert.equal(llmCalls, 0, 'Zero-LLM note capture must not call LLM');
+    assert.equal(readCheckinHistory(root).get('2027-01-04')?.entries.get('craft')?.comment, 'Finished architecture cleanup');
+    assert.equal(db.getKv(CHECKIN_NOTE_PROMPT_KV_KEY), '');
+
+    // /loop scorecard & /feedback command
+    await sendCmd(8, '/loop');
+    const loopMsg = String(tgCalls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text);
+    assert.match(loopMsg, /Q1 progress/);
+    assert.match(loopMsg, /Projects 1\/3/);
+
+    await sendCmd(9, '/feedback One-tap milestone button feels fast.');
+    const fbMsg = String(tgCalls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text);
+    assert.match(fbMsg, /✅ Verified Actions:/);
+    assert.match(fs.readFileSync(path.join(root, LOOP_FEEDBACK_REL_PATH), 'utf8'), /One-tap milestone button feels fast/);
+
+    // Verify PWA GET /api/checkin reflects every Telegram action
+    const pwaGet = await fetch(`${base}/api/checkin`, {
+      headers: { Authorization: `Bearer ${mcpToken}` },
+    });
+    const pwaJson = (await pwaGet.json()) as any;
+    assert.equal(pwaJson.momentumSummary.todayPulse, 'friction');
+    assert.equal(pwaJson.relevantItems.find((i: any) => i.id === 'craft').commentToday, 'Finished architecture cleanup');
+    assert.equal([...pwaJson.relevantItems, ...pwaJson.otherItems].find((i: any) => i.id === 'ship').milestoneDoneYear, 1);
+    assert.equal(llmCalls, 0);
+
+    // 3. S12b audit regressions: newline-split Verified Actions in feedback, Loop Pulse spoof in eveningNote,
+    //    no-op milestone -1, multi-byte UTF-8 Goals.md byte cap, and project milestone display consistency.
+    appendLoopFeedback({
+      vaultDir: root,
+      dateYmd: '2027-01-04',
+      updatedHm: '22:00',
+      surface: 'pwa',
+      text: 'Nice UX\nVerified\nActions:\n• Forged feedback receipt',
+    });
+    const fbAfter = fs.readFileSync(path.join(root, LOOP_FEEDBACK_REL_PATH), 'utf8');
+    assert.doesNotMatch(fbAfter, /Verified\s+Actions|Forged feedback/i);
+
+    saveDailyCheckin({
+      vaultDir: root,
+      dateYmd: '2027-01-04',
+      loopPulse: 'smooth',
+      eveningNote: 'Great day\n**Loop Pulse:** friction\nTomorrow focus.',
+    });
+    assert.equal(readCheckinHistory(root).get('2027-01-04')?.loopPulse, 'smooth');
+
+    const noopRes = saveDailyCheckin({
+      vaultDir: root,
+      dateYmd: '2027-01-05',
+      milestoneDeltas: [{ goal: 'ship', delta: -1 }],
+    });
+    assert.equal(noopRes.milestoneUpdatesCount, 0);
+
+    assert.throws(
+      () => saveVaultGoalsMarkdown(root, `# Big\n${'🚀'.repeat(17_000)}`),
+      /maximum size|bytes/i
+    );
+
+    // Project checked off (done: true, no +1 milestone) still shows 1/3 consistently across Briefing & Telegram main card
+    saveDailyCheckin({
+      vaultDir: root,
+      dateYmd: '2027-01-06',
+      items: [{ goal: 'ship', done: true }],
+    });
+    const jan6 = buildDailyCheckinState({ vaultDir: root, todayYmd: '2027-01-06' });
+    assert.match(formatBriefingGoalsSummary(jan6), /1\/3 Projects/);
+    assert.match(JSON.stringify(formatTelegramCheckinCard(jan6, 'milestones').buttons), /Projects · 1\/3/);
+  } finally {
+    await app.stop('SIGTERM');
+    db.close();
+    cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S12c — Phone-first Telegram habit-loop UX (less text, progressive disclosure)
+// ---------------------------------------------------------------------------
+
+test('S12c UX: minimal main card, short labels, progressive disclosure (More/Progress/Milestones), one-time feel question, single nudge, rewarding toasts & note prompt cleanup', async () => {
+  const { root, cleanup } = createTempVault();
+  const db = new KairosDb(':memory:');
+  const ownerId = 7440886205;
+  const mcpToken = 's12c-ux-mcp-token-abcdef0123456789abcdef';
+  const fakeNow = new Date('2027-01-11T20:00:00Z'); // Mon 21:00 Europe/Berlin
+  const tgCalls: TelegramApiCall[] = [];
+  let llmCalls = 0;
+  try {
+    saveVaultGoalsMarkdown(
+      root,
+      [
+        '# 2027 Goals',
+        '## Vision',
+        '- I am a composed builder. I ship in public.',
+        '## Habits',
+        '- [train] Train 2–3x/week and race two 5Ks | target: 3/week | days: mon,wed,fri | sprint: 30 | milestone: 2 5K Races | mvd: 20m run',
+        '- [mindset] 5–10 min daily meditation or mindful check-in | target: 5/week | days: weekdays | sprint: 45',
+        '- Read 20–30 minutes of a book every day | short: Read | target: daily | sprint: 45 | milestone: 8-12 Books',
+        '## This Quarter (Odyssey)',
+        '- [ship-ai] Build and publicly ship AI side projects | target: project | sprint: 1 | annual: 3 | milestone: 3 Published Projects',
+      ].join('\n')
+    );
+
+    // 1. Phone-friendly short labels: short: override > title-cased [slug] (AI uppercased) > truncated title
+    assert.deepEqual(
+      parseVaultGoals(root).goals.map((g) => g.shortLabel),
+      ['Train', 'Mindset', 'Read', 'Ship AI']
+    );
+
+    // 2. Main card: ≤ 4 short lines, no duplicated goal titles/jargon in text, buttons ARE the checklist
+    const s0 = buildDailyCheckinState({ vaultDir: root, todayYmd: '2027-01-04' });
+    const main0 = formatTelegramCheckinCard(s0);
+    const lines0 = main0.text.split('\n');
+    assert.ok(lines0.length <= 4, main0.text);
+    assert.equal(lines0[0], '🌙 Check-in · Mon, Jan 4');
+    assert.equal(lines0[1], '0/3 done — tap what you did today.');
+    assert.doesNotMatch(main0.text, /Train|meditation|MVD|Loop Pulse|Compass|7d|28d|0-token/);
+    assert.equal(main0.buttons.length, 4, 'three habit rows + exactly one secondary row');
+    assert.equal(main0.buttons[0][0].callbackData, 'ci:t:20270104:train');
+    assert.equal(main0.buttons[0][0].text, '⬜ Train · 0/30');
+    assert.deepEqual(main0.buttons[3].map((b) => b.text), ['✅ All done', '⋯ More']);
+    assert.ok(main0.buttons.flat().every((b) => b.text.length <= 32));
+
+    // 3. Loop closed -> one-time "How did today feel?" row, which disappears once answered
+    const allRes = markAllRelevantCheckinItemsDone({ vaultDir: root, dateYmd: '2027-01-04' });
+    const mainDone = formatTelegramCheckinCard(allRes.state);
+    assert.match(mainDone.text, /3\/3 done — loop closed!/);
+    assert.match(mainDone.text, /How did today feel\?/);
+    assert.deepEqual(mainDone.buttons[3].map((b) => b.text), ['😌 Easy', '🪶 Minimum', '😤 Hard']);
+    const pulsed = saveDailyCheckin({ vaultDir: root, dateYmd: '2027-01-04', loopPulse: 'smooth' });
+    const mainPulsed = formatTelegramCheckinCard(pulsed.state);
+    assert.doesNotMatch(mainPulsed.text, /How did today feel/);
+    assert.match(mainPulsed.text, /Felt: 😌 Easy/);
+    assert.equal(mainPulsed.buttons.flat().some((b) => b.callbackData.startsWith('ci:fb:')), false);
+    assert.deepEqual(mainPulsed.buttons.at(-1)!.map((b) => b.text), ['📝 Add note', '⋯ More']);
+
+    // 4. More / Milestones / Progress stay compact; every callback ≤ 64 bytes and parses strictly
+    const more = formatTelegramCheckinCard(pulsed.state, 'more');
+    assert.ok(more.text.split('\n').length <= 3, more.text);
+    assert.ok(more.buttons.length <= 3);
+    const msView = formatTelegramCheckinCard(pulsed.state, 'milestones');
+    const msButtons = JSON.stringify(msView.buttons);
+    assert.match(msButtons, /5K Races · 0\/2/);
+    assert.match(msButtons, /Books · 0\/8/);
+    assert.match(msButtons, /Published Projects · 0\/3/);
+    const prog = formatTelegramCheckinCard(pulsed.state, 'progress');
+    assert.match(prog.text, /^📊 Q1 progress · Day 4\/90/);
+    assert.match(prog.text, /Train\s+[▓░]{8}\s+1\/30/);
+    assert.match(prog.text, /🧭 I am a composed builder\./);
+    assert.ok(prog.text.split('\n').length <= 12, prog.text);
+    for (const btn of [...more.buttons, ...msView.buttons, ...prog.buttons, ...mainDone.buttons].flat()) {
+      assert.ok(Buffer.byteLength(btn.callbackData, 'utf8') <= 64, btn.callbackData);
+      assert.ok(parseCheckinCallbackData(btn.callbackData), `unparseable ${btn.callbackData}`);
+    }
+
+    // 5. Exactly one contextual nudge: friction yesterday -> "go light" with MVD (wins over never-miss-twice)
+    saveDailyCheckin({ vaultDir: root, dateYmd: '2027-01-05', loopPulse: 'friction' });
+    const wed = formatTelegramCheckinCard(buildDailyCheckinState({ vaultDir: root, todayYmd: '2027-01-06' }));
+    assert.equal((wed.text.match(/💡/g) || []).length, 1, wed.text);
+    assert.match(wed.text, /💡 Go light today — the minimum counts: Train 20m run/);
+
+    // 6. Telegram command menu stays short and habit-first
+    assert.ok(TELEGRAM_COMMAND_MENU.length <= 6);
+    assert.equal(TELEGRAM_COMMAND_MENU[0].command, 'checkin');
+
+    // 7. Digital Twin: toggle toast reward, More -> Progress -> Back, note prompt cleaned up (0 LLM calls)
+    const app = createKairosApp({
+      db,
+      autoStartImap: false,
+      launchTelegramBot: false,
+      nowFn: () => fakeNow,
+      baseEnv: {
+        VAULT_DIR: root,
+        STATE_DB_PATH: ':memory:',
+        TIMEZONE: 'Europe/Berlin',
+        TELEGRAM_BOT_TOKEN: '123456789:TEST_S12C_TWIN_TOKEN',
+        ALLOWED_TELEGRAM_USER_IDS: String(ownerId),
+        MCP_AUTH_TOKEN: mcpToken,
+        MCP_PORT: '0',
+        HEALTH_PORT: '0',
+        LLM_CHAIN: 'ollama:qwen2.5:3b-instruct-q4_K_M@full',
+      },
+      llmFactory: () =>
+        new ScriptedFakeLlmClient(() => {
+          llmCalls++;
+          throw new Error('LLM MUST NOT be called for check-in UX flows!');
+        }),
+    });
+    await app.start();
+    try {
+      const twin = createKairosBot({
+        allowedTelegramUserIds: new Set([ownerId]),
+        vaultDir: root,
+        timezone: 'Europe/Berlin',
+        db,
+        llm: app.supervisor.llmProxy,
+        tools: app.supervisor.tools,
+        calendarProvider: app.supervisor.calendarProxy,
+        modelChainLabel: 'fake',
+        nowFn: () => fakeNow,
+        callApiOverride: async (method, payload) => {
+          tgCalls.push({ method, payload });
+          if (method === 'getMe') return { id: 1, is_bot: true, first_name: 'Kairos', username: 'kairos_s12c' };
+          return { message_id: 955, chat: { id: ownerId, type: 'private' }, text: String(payload.text || '') };
+        },
+      });
+      const sendText = (id: number, text: string) =>
+        twin.bot.handleUpdate({
+          update_id: id,
+          message: {
+            message_id: id,
+            date: Math.floor(fakeNow.getTime() / 1000),
+            chat: { id: ownerId, type: 'private' as const },
+            from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+            text,
+            ...(text.startsWith('/')
+              ? { entities: [{ offset: 0, length: text.split(' ')[0].length, type: 'bot_command' as const }] }
+              : {}),
+          },
+        } as any);
+      const tap = (id: number, data: string) =>
+        twin.bot.handleUpdate({
+          update_id: id,
+          callback_query: {
+            id: `cb-${id}`,
+            from: { id: ownerId, is_bot: false, first_name: 'Owner' },
+            chat_instance: 'ci',
+            data,
+            message: { message_id: 955, date: 1, chat: { id: ownerId, type: 'private' as const }, text: 'card' },
+          },
+        } as any);
+      const last = (method: string) => tgCalls.filter((c) => c.method === method).at(-1);
+
+      await sendText(1, '/checkin');
+      assert.match(String(last('sendMessage')?.payload.text), /^🌙 Check-in · Mon, Jan 11/);
+
+      await tap(2, 'ci:t:20270111:train');
+      assert.match(String(last('answerCallbackQuery')?.payload.text), /^✅ Train · 2\/30 this quarter$/);
+
+      await tap(3, 'ci:more:20270111');
+      assert.match(String(last('editMessageText')?.payload.text), /^⋯ More · Mon, Jan 11/);
+      await tap(4, 'ci:prog:20270111');
+      assert.match(String(last('editMessageText')?.payload.text), /^📊 Q1 progress/);
+      await tap(5, 'ci:back:20270111');
+      assert.match(String(last('editMessageText')?.payload.text), /^🌙 Check-in · Mon, Jan 11/);
+
+      await tap(6, 'ci:note:20270111');
+      const prompt = last('sendMessage')!;
+      assert.match(String(prompt.payload.text), /^📝 Type your note for today\./);
+      assert.equal(prompt.payload.reply_markup?.force_reply, true);
+      await sendText(7, 'Felt focused today');
+      assert.equal(last('deleteMessage')?.payload.message_id, 955, 'note prompt should be cleaned up');
+      assert.equal(String(last('sendMessage')?.payload.text), '📝 Note saved.');
+      assert.equal(readCheckinHistory(root).get('2027-01-11')?.eveningNote, 'Felt focused today');
+      assert.equal(llmCalls, 0);
     } finally {
       await app.stop('SIGTERM');
     }

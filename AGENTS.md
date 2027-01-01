@@ -1,8 +1,9 @@
 # AGENTS.md — Kairos Contributor & Coding-Agent Rules
 
 ## Where to Start
-- Read [docs/PLAN.md](file:///home/ubuntu/projects/kairos/docs/PLAN.md) for the Lean PRD (v6 consumer-centric multi-surface continuity layer), live operational state (`CALENDAR_BACKEND=none`, local Restic backups), and Agile vertical slices **`S0`–`S13`** (`S0`–`S8` shipped; `S9`–`S13` consumer & multi-surface wave).
-- Follow [.agents/skills/ship-slice/SKILL.md](file:///home/ubuntu/projects/kairos/.agents/skills/ship-slice/SKILL.md) when executing any slice (`S2`–`S13`).
+- Read [docs/ARCHITECTURE.md](file:///home/ubuntu/projects/kairos/docs/ARCHITECTURE.md) **first** (≤ 220-line contract map: HTTP topology, SQLite/KV registry, vault contracts, extension recipes, and test tripwires). Do **not** bulk-read untouched `agent/src/*` files or `regression.test.ts` — follow [.agents/rules/architecture.md](file:///home/ubuntu/projects/kairos/.agents/rules/architecture.md) and update `docs/ARCHITECTURE.md` in the same slice when contracts change.
+- Read [docs/PLAN.md](file:///home/ubuntu/projects/kairos/docs/PLAN.md) for the Lean PRD (v7 closed-loop daily continuity & multi-surface control plane), live operational state (`CALENDAR_BACKEND=none`, local Restic backups), and Agile vertical slices **`S0`–`S14`** (`S0`–`S12` shipped; `S13`–`S14` next).
+- Follow [.agents/skills/ship-slice/SKILL.md](file:///home/ubuntu/projects/kairos/.agents/skills/ship-slice/SKILL.md) when executing any slice (`S2`–`S14`).
 - **Single-codebase rule:** Evolve `/home/ubuntu/projects/kairos` as the Core Engine. Keep personal data strictly in git-ignored `./vault`, `.env`, and the `kairos_state` Docker volume. Any future commercial hosting/billing control plane belongs in a separate private `kairos-cloud` repo.
 
 ## Architecture Overview
@@ -21,9 +22,10 @@
   - `setup.ts` — Interactive & `--non-interactive` 5-minute onboarding CLI (`npm run setup` / `scripts/setup.sh`) writing atomic `0600` `.env`, auto-generating `RESTIC_PASSWORD` & optional `MCP_AUTH_TOKEN`, seeding `vault/` from `vault.example/` without overwriting personal files.
   - `google.ts` — Google Calendar v3 helpers (`buildCalendarEventResource`, OAuth verification, CRUD).
   - `providers/calendar/` — `CalendarProvider` interface, `DisabledCalendarProvider` (`none`), `GoogleCalendarProvider` (`google`), read-only `IcsCalendarProvider` (`ics.ts`: HTTPS-only DNS-pinned fetch, 5 MB cap, RRULE expansion, stale-cache fallback), and two-way `CaldavCalendarProvider` (`caldav.ts`: `tsdav`, exact-origin lock, DNS-pinned HTTPS, RFC 5545 CRUD with CRLF defense & partial update merging).
-  - `tools/` — Tool registry (`index.ts`) and domain tool modules (`vaultTools.ts`, `stateTools.ts`, `calendarTools.ts`, `webTools.ts`).
+  - `tools/` — Tool registry (`index.ts`) and domain tool modules (`vaultTools.ts`, `stateTools.ts`, `calendarTools.ts`, `webTools.ts`, `checkinTools.ts`).
+  - `checkin.ts` — Plain-Markdown `09-Goals/` goal parser, calendar/vault daily relevance evaluator (busy-day MVD, weekly quota urgency, `"Missed yesterday"`, rolling 7d/28d momentum), atomic `09-Goals/Checkins.md` writer with symlink/FIFO & injection guards, Telegram checklist formatter (`ci:t:<YYYYMMDD>:<slug>`), and `EVENING_CHECKIN_TIME` parser.
   - `runtime.ts` — Shared agent turn loop (`runAgentTurn`), `core` tool-profile execution guard, `stripSpoofedReceipts`, `action_ledger` recording, and deterministic receipt footer.
-  - `briefing.ts` — Deterministic context gathering (provider-aware calendar + backup scope badge), LLM synthesis, and outage-proof fallback briefing.
+  - `briefing.ts` — Deterministic context gathering (provider-aware calendar + relevant today goals/momentum + backup scope badge), LLM synthesis, and outage-proof fallback briefing.
   - `dropzone.ts` — Zero-tool (`functionDeclarations: []`) untrusted PDF/photo/voice/forward/email extraction, strict proposal sanitization, proposal card formatting, and atomic 1-tap `pending_actions` commit with disk snapshot rollback.
   - `imap.ts` — Read-only Forward-to-Kairos `IMAP` dropbox (`imapflow` with `{ readOnly: true }`, zero `SMTP`, RFC 3501 `UID`/`UIDVALIDITY` watermark + atomic DB commit, bounded MIME/HTML parser, TLS policy, secret scrubbing, and undelivered retry).
   - `userProfile.ts` — Portable `vault/USER.md` reader, 1-tap proposal sanitization, section-aware Markdown insertion, and atomic `up:` commit/rollback.

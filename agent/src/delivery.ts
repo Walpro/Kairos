@@ -1,4 +1,4 @@
-import type { KairosBotHandle } from './bot';
+import { TELEGRAM_COMMAND_MENU, type KairosBotHandle } from './bot';
 import type { PendingActionRow, ReminderRow } from './db';
 
 export const LOCAL_FALLBACK_CHAT_ID = 'local';
@@ -16,6 +16,7 @@ export interface DeliveryChannel {
   start?(): Promise<void> | void;
   stop?(signal?: string): Promise<void> | void;
   deliverMorningBriefing?(targetChatId: string): Promise<boolean>;
+  deliverEveningCheckin?(targetChatId: string): Promise<boolean>;
   deliverUserProfileProposal?(row: PendingActionRow): Promise<boolean>;
   deliverDropzoneProposal?(row: PendingActionRow, fallbackNotice?: string): Promise<boolean>;
   deliverReminder?(reminder: ReminderRow): Promise<boolean>;
@@ -25,6 +26,7 @@ export interface DeliveryChannel {
 export interface DeliveryRouterDeps {
   channels?: DeliveryChannel[];
   runHeadlessBriefing?: () => Promise<void>;
+  runHeadlessEveningCheckin?: () => Promise<void>;
   scrubErrorFn?: (err: unknown) => string;
   warnFn?: (msg: string) => void;
 }
@@ -32,11 +34,13 @@ export interface DeliveryRouterDeps {
 export class DeliveryRouter {
   private readonly channels: DeliveryChannel[] = [];
   private readonly runHeadlessBriefing?: () => Promise<void>;
+  private readonly runHeadlessEveningCheckin?: () => Promise<void>;
   private readonly scrubErrorFn: (err: unknown) => string;
   private readonly warnFn: (msg: string) => void;
 
   constructor(deps: DeliveryRouterDeps = {}) {
     this.runHeadlessBriefing = deps.runHeadlessBriefing;
+    this.runHeadlessEveningCheckin = deps.runHeadlessEveningCheckin;
     this.scrubErrorFn =
       deps.scrubErrorFn ?? ((err) => (err instanceof Error ? err.message : String(err)));
     this.warnFn = deps.warnFn ?? ((msg) => console.warn(msg));
@@ -119,6 +123,39 @@ export class DeliveryRouter {
       } catch (err) {
         this.warnFn(
           `[Delivery] Morning briefing failed on "${ch.id}": ${this.scrubErrorFn(err)}`
+        );
+      }
+    }
+    return { deliveredCount, persistedHeadless: false };
+  }
+
+  async deliverEveningCheckin(
+    targetChatId?: string | null
+  ): Promise<{ deliveredCount: number; persistedHeadless: boolean }> {
+    const checkinChannels = this.channels.filter(
+      (ch) => ch.enabled && typeof ch.deliverEveningCheckin === 'function'
+    );
+    if (checkinChannels.length === 0) {
+      if (this.runHeadlessEveningCheckin) {
+        await this.runHeadlessEveningCheckin();
+        return { deliveredCount: 0, persistedHeadless: true };
+      }
+      return { deliveredCount: 0, persistedHeadless: false };
+    }
+
+    const cleanChatId = typeof targetChatId === 'string' ? targetChatId.trim() : '';
+    if (!cleanChatId) {
+      return { deliveredCount: 0, persistedHeadless: false };
+    }
+
+    let deliveredCount = 0;
+    for (const ch of checkinChannels) {
+      try {
+        const sent = await ch.deliverEveningCheckin!(cleanChatId);
+        if (sent) deliveredCount++;
+      } catch (err) {
+        this.warnFn(
+          `[Delivery] Evening check-in failed on "${ch.id}": ${this.scrubErrorFn(err)}`
         );
       }
     }
@@ -218,6 +255,9 @@ export function createTelegramDeliveryChannel(opts: {
     }),
     start: () => {
       if (!launchBot) return;
+      botHandle.bot.telegram.setMyCommands([...TELEGRAM_COMMAND_MENU]).catch(() => {
+        // Non-fatal: the command menu is a discoverability nicety
+      });
       botHandle.bot.launch().catch((err) => {
         if (onFatalLaunchError) {
           onFatalLaunchError(err);
@@ -237,6 +277,11 @@ export function createTelegramDeliveryChannel(opts: {
     deliverMorningBriefing: async (targetChatId: string) => {
       if (!isTelegramChatId(targetChatId)) return false;
       await botHandle.deliverMorningBriefingToChat(targetChatId);
+      return true;
+    },
+    deliverEveningCheckin: async (targetChatId: string) => {
+      if (!isTelegramChatId(targetChatId)) return false;
+      await botHandle.deliverEveningCheckinToChat(targetChatId);
       return true;
     },
     deliverUserProfileProposal: async (row: PendingActionRow) => {

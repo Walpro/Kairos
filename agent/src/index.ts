@@ -49,6 +49,9 @@ if (config.imap.misconfiguredReason) {
     `[IMAP] Misconfigured and disabled: ${app.supervisor.scrubError(config.imap.misconfiguredReason)}`
   );
 }
+if (config.eveningCheckinInvalidReason) {
+  console.warn(`[Check-In] ${app.supervisor.scrubError(config.eveningCheckinInvalidReason)}`);
+}
 
 const mcpEnabled = isMcpTokenConfigured(config.mcpAuthToken);
 const settingsWritability = app.settingsStore.getWritabilityStatus();
@@ -66,9 +69,10 @@ const briefingTask = cron.schedule(
   { timezone: config.timezone }
 );
 
-// Reminder Cron (every minute — marks sent ONLY after channel delivery succeeds)
+// Reminder & Evening Check-In Cron (every minute — marks sent ONLY after channel delivery succeeds)
 const reminderTask = cron.schedule('* * * * *', async () => {
   await app.runReminderTick();
+  await app.runEveningCheckinTick();
 });
 
 app
@@ -84,7 +88,7 @@ app
       );
     }
     console.log(
-      `Kairos v2 agent running (models=${config.modelChainLabel}, calendar=${cal.backend}, imap=${config.imap.enabled ? 'on' : 'off'}, mcp=${mcpEnabled ? 'on' : 'off'}, channels=[${app.deliveryRouter.formatStatusLine()}], tz=${config.timezone}).`
+      `Kairos v2 agent running (models=${config.modelChainLabel}, calendar=${cal.backend}, imap=${config.imap.enabled ? 'on' : 'off'}, mcp=${mcpEnabled ? 'on' : 'off'}, checkin=${config.eveningCheckinTime ?? 'off'}, channels=[${app.deliveryRouter.formatStatusLine()}], tz=${config.timezone}).`
     );
   })
   .catch((err) => {

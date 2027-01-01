@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: "Require updating regression tests and running the hermetic verify.sh gate before live cutover after code or infrastructure changes."
+---
+
 # Testing Requirement for Kairos
 
 Whenever a new feature, integration, or architectural change is implemented (e.g., modifying `agent/src/bot.ts`, `agent/src/index.ts`, adding a provider/MCP server, or updating infrastructure):

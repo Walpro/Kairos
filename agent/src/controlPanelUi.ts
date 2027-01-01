@@ -50,6 +50,7 @@ export const CONTROL_PANEL_HTML = `<!doctype html>
         <button type="button" class="tab-btn tab-active" role="tab" data-tab="chat" aria-selected="true">Chat</button>
         <button type="button" class="tab-btn" role="tab" data-tab="dropzone" aria-selected="false">Dropzone <span id="pending-count-badge" class="pill hidden">0</span></button>
         <button type="button" class="tab-btn" role="tab" data-tab="briefing" aria-selected="false">Briefing</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="checkin" aria-selected="false">Check-In</button>
         <button type="button" class="tab-btn" role="tab" data-tab="timeline" aria-selected="false">Trust Timeline</button>
         <button type="button" class="tab-btn" role="tab" data-tab="settings" aria-selected="false">Settings</button>
       </nav>
@@ -128,8 +129,95 @@ export const CONTROL_PANEL_HTML = `<!doctype html>
           <div id="briefing-content" class="stack"></div>
         </section>
         <section class="card">
+          <div class="card-head">
+            <h2>Today's Relevant Goals &amp; Momentum</h2>
+            <button id="briefing-open-checkin-btn" type="button" class="btn btn-secondary btn-xs">Open Check-In</button>
+          </div>
+          <div id="briefing-goals-list" class="status-list"></div>
+        </section>
+        <section class="card">
           <h2>Upcoming Briefing Agenda</h2>
           <div id="briefing-agenda-list" class="status-list"></div>
+        </section>
+      </div>
+
+      <div id="tab-panel-checkin" class="hidden">
+        <section class="card">
+          <div class="card-head">
+            <h2>Daily Check-In</h2>
+            <div class="inline-actions">
+              <button id="checkin-today-btn" type="button" class="btn btn-secondary btn-xs">Today</button>
+              <button id="checkin-yesterday-btn" type="button" class="btn btn-secondary btn-xs">Yesterday</button>
+              <input id="checkin-date-input" class="checkin-date-input" type="date" aria-label="Check-in date">
+              <button id="checkin-reload-btn" type="button" class="btn btn-secondary btn-xs">Load</button>
+            </div>
+          </div>
+          <p id="checkin-vision-line" class="muted small hidden"></p>
+          <p id="checkin-meta-line" class="muted small"></p>
+          <div id="checkin-coach-banner" class="banner banner-warn hidden"></div>
+          <div id="checkin-banner" class="banner hidden"></div>
+          <div id="checkin-receipt-box" class="hidden"></div>
+          <div id="checkin-momentum-grid" class="overview-grid"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Relevant Today</h2>
+            <div class="inline-actions">
+              <span class="pill">09-Goals/Checkins.md</span>
+              <button id="checkin-toggle-goals-btn" type="button" class="btn btn-secondary btn-xs">Edit Goals.md</button>
+            </div>
+          </div>
+          <div id="checkin-list" class="stack"></div>
+          <div id="checkin-other-section" class="subpanel hidden">
+            <h3>Off-Schedule / Weekly Target Met</h3>
+            <div id="checkin-other-list" class="stack"></div>
+          </div>
+          <div class="divider"></div>
+          <div class="field-row">
+            <label>Loop Pulse (Calibrates Tomorrow's Briefing)</label>
+            <div id="checkin-pulse-row" class="inline-actions">
+              <button type="button" class="btn btn-secondary btn-xs" data-pulse="smooth">🔥 Smooth</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-pulse="mvd">⚡ Used MVD</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-pulse="friction">🧱 Friction</button>
+            </div>
+          </div>
+          <div class="field-row">
+            <label for="checkin-evening-note">Evening Note / Day Comment</label>
+            <textarea id="checkin-evening-note" rows="3" placeholder="Quick reflection, win of the day, energy level, or note for tomorrow..."></textarea>
+          </div>
+          <div class="card-footer">
+            <button id="checkin-save-btn" type="button" class="btn btn-primary">Save Check-In</button>
+            <span class="muted small">Commits atomically to plain Markdown with verified action_ledger receipts.</span>
+          </div>
+        </section>
+
+        <section id="goals-editor-card" class="card hidden">
+          <div class="card-head">
+            <h2>Edit 09-Goals/Goals.md</h2>
+            <span class="pill">Plain Markdown</span>
+          </div>
+          <p class="muted small">Paste your personal vision and commitments below. Saves atomically to <code>vault/09-Goals/Goals.md</code>.</p>
+          <div id="goals-banner" class="banner hidden"></div>
+          <textarea id="goals-markdown-input" rows="12" placeholder="# 2027 Goals..."></textarea>
+          <div class="card-footer">
+            <button id="goals-save-btn" type="button" class="btn btn-primary">Save Goals.md</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Loop &amp; UX Feedback</h2>
+          <p class="muted small">Log what felt effortless or clunky in Telegram / PWA to <code>09-Goals/Loop-Feedback.md</code>.</p>
+          <div id="loop-feedback-banner" class="banner hidden"></div>
+          <div class="inline-form">
+            <input id="loop-feedback-input" type="text" placeholder="e.g. Love the Q1 progress bar; add a weekly review summary...">
+            <button id="loop-feedback-btn" type="button" class="btn btn-secondary">Log Feedback</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Recent Check-In Days</h2>
+          <div id="checkin-recent-list" class="status-list"></div>
         </section>
       </div>
 
@@ -355,8 +443,17 @@ export const CONTROL_PANEL_HTML = `<!doctype html>
 
           <div class="divider"></div>
 
-          <h3>Channels &amp; Encrypted Backup Scope</h3>
+          <h3>Channels, Daily Loop &amp; Encrypted Backup Scope</h3>
           <div id="channels-list" class="status-list"></div>
+          <div class="divider"></div>
+          <div class="field-row">
+            <label for="input-EVENING_CHECKIN_TIME">Evening Check-In Push Time (24h HH:MM or <code>off</code>)</label>
+            <div class="inline-form">
+              <input id="input-EVENING_CHECKIN_TIME" type="text" placeholder="21:00">
+              <button id="save-checkin-time-btn" type="button" class="btn btn-secondary">Save Time</button>
+            </div>
+          </div>
+          <div id="checkin-time-banner" class="banner hidden"></div>
           <div id="backup-card" class="backup-box"></div>
         </section>
       </div>
@@ -682,6 +779,95 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--primary); o
   border: 1px solid var(--border);
   background: var(--surface-alt);
   font-size: 13px;
+}
+.checkin-date-input {
+  width: auto;
+  padding: 4px 8px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  color: var(--text);
+}
+.checkin-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.checkin-item-done {
+  border-color: var(--ok-bd);
+  background: var(--ok-bg);
+}
+.checkin-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.checkin-check-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  flex: 1;
+  min-width: 180px;
+}
+.checkin-check-label input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  accent-color: var(--primary);
+}
+.checkin-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.checkin-reasons {
+  font-size: 12px;
+  color: var(--muted);
+}
+.checkin-comment {
+  font-size: 12px;
+}
+.checkin-why {
+  font-size: 12px;
+  font-style: italic;
+  color: var(--muted);
+}
+.checkin-sprint-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pbar {
+  display: inline-flex;
+  gap: 2px;
+  vertical-align: middle;
+}
+.pbar-seg {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--border);
+}
+.pbar-seg-fill {
+  background: var(--primary);
+}
+.pulse-active {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
 }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 `;
@@ -1043,6 +1229,7 @@ export const CONTROL_PANEL_JS = `(function () {
     byId('save-llm-btn').disabled = saveDisabled;
     byId('save-calendar-btn').disabled = saveDisabled;
     byId('save-imap-btn').disabled = saveDisabled;
+    if (byId('save-checkin-time-btn')) byId('save-checkin-time-btn').disabled = saveDisabled;
 
     var chList = byId('channels-list');
     clearEl(chList);
@@ -1153,6 +1340,9 @@ export const CONTROL_PANEL_JS = `(function () {
     byId('input-IMAP_MAILBOX').value = (s.IMAP_MAILBOX && s.IMAP_MAILBOX.value) || 'INBOX';
     byId('input-IMAP_POLL_INTERVAL_SECONDS').value = (s.IMAP_POLL_INTERVAL_SECONDS && s.IMAP_POLL_INTERVAL_SECONDS.value) || '60';
     byId('input-IMAP_ALLOWED_SENDERS').value = (s.IMAP_ALLOWED_SENDERS && s.IMAP_ALLOWED_SENDERS.value) || '';
+    if (byId('input-EVENING_CHECKIN_TIME')) {
+      byId('input-EVENING_CHECKIN_TIME').value = (s.EVENING_CHECKIN_TIME && s.EVENING_CHECKIN_TIME.value) || '21:00';
+    }
 
     renderSecretGroup('llm-secret-fields', SECRET_GROUPS.llm, s);
     renderSecretGroup('caldav-secret-fields', SECRET_GROUPS.caldav, s);
@@ -1417,6 +1607,18 @@ export const CONTROL_PANEL_JS = `(function () {
   byId('save-imap-btn').addEventListener('click', function () {
     savePatch(buildImapDraft(), SECRET_GROUPS.imap, 'imap-test-banner', 'Email dropbox saved and hot-reloaded.');
   });
+
+  if (byId('save-checkin-time-btn')) {
+    byId('save-checkin-time-btn').addEventListener('click', function () {
+      var val = byId('input-EVENING_CHECKIN_TIME').value.trim();
+      savePatch(
+        { EVENING_CHECKIN_TIME: val || '21:00' },
+        [],
+        'checkin-time-banner',
+        'Evening check-in time saved and hot-reloaded.'
+      );
+    });
+  }
 
   byId('mcp-local-token').addEventListener('input', renderMcpSnippet);
 

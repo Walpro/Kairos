@@ -4,6 +4,15 @@ import * as net from 'net';
 import { createKairosBot, scrubBotToken } from './bot';
 import { LAST_HEADLESS_BRIEFING_KV_KEY, runMorningBriefing } from './briefing';
 export { LAST_HEADLESS_BRIEFING_KV_KEY };
+import {
+  EVENING_CHECKIN_LAST_DATE_KV_KEY,
+  LAST_HEADLESS_CHECKIN_KV_KEY,
+  buildDailyCheckinState,
+  formatLocalHm,
+  getTodayCalendarSummarySafely,
+  parseEveningCheckinTime,
+} from './checkin';
+export { EVENING_CHECKIN_LAST_DATE_KV_KEY, LAST_HEADLESS_CHECKIN_KV_KEY };
 import { loadConfig, type AppConfig } from './config';
 import { createControlPanelHandler, type ControlPanelProbeHooks } from './controlPanel';
 import { KairosDb, type PendingActionRow } from './db';
@@ -42,10 +51,11 @@ import {
   RuntimeSettingsStore,
   type PublicSettingsSnapshot,
 } from './runtimeSettings';
-import { ToolRegistry } from './tools';
+import { ToolRegistry, formatLocalYmd } from './tools';
 import { createCalendarTools } from './tools/calendarTools';
+import { createCheckinTools } from './tools/checkinTools';
 import { createStateTools } from './tools/stateTools';
-import { createVaultTools, ensureInboxExists } from './tools/vaultTools';
+import { createVaultTools, ensureInboxExists, readOpenInboxItems } from './tools/vaultTools';
 import { createWebTools } from './tools/webTools';
 
 const MAX_KNOWN_SECRETS = 64;
@@ -262,6 +272,11 @@ function validateRawEnvBeforeLoad(
       `Invalid IMAP_POLL_INTERVAL_SECONDS "${scrub(rawImapPoll)}" (expected integer >= 15).`
     );
   }
+
+  const eveningCheckin = parseEveningCheckinTime(candidateEnv.EVENING_CHECKIN_TIME);
+  if (eveningCheckin.invalidReason) {
+    throw new Error(scrub(eveningCheckin.invalidReason));
+  }
 }
 
 function validateCandidateRuntimeConfig(
@@ -419,6 +434,7 @@ export class RuntimeSupervisor {
         getFallbackApprovalChatId: this.getFallbackApprovalChatId,
       }),
       ...createStateTools(this.db),
+      ...createCheckinTools(config.vaultDir, this.calendarProxy),
       ...createCalendarTools(this.calendarProxy),
       ...createWebTools(config.braveSearchApiKey),
     ];
@@ -598,6 +614,7 @@ export interface KairosAppHandle {
   getMcpPort: () => number;
   runBriefingTick: () => Promise<void>;
   runReminderTick: () => Promise<void>;
+  runEveningCheckinTick: () => Promise<void>;
   start: () => Promise<void>;
   stop: (signal?: string) => Promise<void>;
 }
@@ -699,8 +716,25 @@ export function createKairosApp(opts: CreateKairosAppOptions = {}): KairosAppHan
     });
   };
 
+  const runHeadlessEveningCheckin = async () => {
+    const now = nowFn();
+    const cfg = supervisor.getConfig();
+    const todayYmd = formatLocalYmd(now, cfg.timezone);
+    const state = buildDailyCheckinState({ vaultDir: cfg.vaultDir, todayYmd });
+    db.setKv(
+      LAST_HEADLESS_CHECKIN_KV_KEY,
+      JSON.stringify({
+        dateYmd: todayYmd,
+        completedCount: state.momentumSummary.completedRelevantCount,
+        relevantCount: state.momentumSummary.relevantCount,
+        createdAtMs: now.getTime(),
+      })
+    );
+  };
+
   deliveryRouter = new DeliveryRouter({
     runHeadlessBriefing,
+    runHeadlessEveningCheckin,
     scrubErrorFn: (err) => supervisor.scrubError(err),
     warnFn,
   });
@@ -808,6 +842,69 @@ export function createKairosApp(opts: CreateKairosAppOptions = {}): KairosAppHan
     }
   };
 
+  const runEveningCheckinTick = async () => {
+    if (shuttingDown) return;
+    inFlightOps++;
+    try {
+      const cfg = supervisor.getConfig();
+      if (!cfg.eveningCheckinTime) return;
+      const now = nowFn();
+      const currentHm = formatLocalHm(now, cfg.timezone);
+      if (currentHm !== cfg.eveningCheckinTime) return;
+      const todayYmd = formatLocalYmd(now, cfg.timezone);
+      if (db.getKv(EVENING_CHECKIN_LAST_DATE_KV_KEY) === todayYmd) return;
+
+      const calendarSummary = await getTodayCalendarSummarySafely(
+        supervisor.calendarProxy,
+        cfg.timezone,
+        now
+      );
+      let openInboxItems: string[] = [];
+      try {
+        openInboxItems = readOpenInboxItems(cfg.vaultDir);
+      } catch {
+        openInboxItems = [];
+      }
+      const state = buildDailyCheckinState({
+        vaultDir: cfg.vaultDir,
+        todayYmd,
+        timezone: cfg.timezone,
+        calendarSummary,
+        openInboxItems,
+      });
+      if (
+        state.momentumSummary.activeGoalsCount === 0 ||
+        state.momentumSummary.relevantCount === 0 ||
+        state.momentumSummary.completedRelevantCount >= state.momentumSummary.relevantCount
+      ) {
+        // Smart-quiet: record date so we don't re-check or push unnecessary noise
+        db.setKv(EVENING_CHECKIN_LAST_DATE_KV_KEY, todayYmd);
+        return;
+      }
+
+      const chatId = db.getPrimaryChatId();
+      if (!chatId && deliveryRouter.hasEnabledPushChannel()) {
+        if (hasLocalPullSurface()) {
+          await runHeadlessEveningCheckin();
+          db.setKv(EVENING_CHECKIN_LAST_DATE_KV_KEY, todayYmd);
+        }
+        return;
+      }
+      const delivery = await deliveryRouter.deliverEveningCheckin(chatId);
+      if (delivery.deliveredCount > 0 && !delivery.persistedHeadless) {
+        await runHeadlessEveningCheckin();
+      }
+      if (delivery.deliveredCount > 0 || delivery.persistedHeadless) {
+        db.setKv(EVENING_CHECKIN_LAST_DATE_KV_KEY, todayYmd);
+      }
+    } catch (err) {
+      console.error('Evening Check-In Cron Error:', supervisor.scrubError(err));
+    } finally {
+      inFlightOps--;
+      maybeCloseDbAfterDrain();
+    }
+  };
+
   // Local-only Health Check Server (does NOT call external APIs)
   const healthServer = http.createServer((req, res) => {
     if (req.url === '/health') {
@@ -900,6 +997,7 @@ export function createKairosApp(opts: CreateKairosAppOptions = {}): KairosAppHan
     getMcpPort: () => getBoundPort(mcpServer, initialConfig.mcpPort),
     runBriefingTick,
     runReminderTick,
+    runEveningCheckinTick,
     start: async () => {
       await listenServer(healthServer, initialConfig.healthPort, '127.0.0.1');
       try {

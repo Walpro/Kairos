@@ -6,6 +6,7 @@ import { LOCAL_FALLBACK_CHAT_ID } from './delivery';
 import type { CalendarProvider } from './providers/calendar';
 import { safeVaultPath } from './security';
 import { ToolRegistry } from './tools';
+import { createCheckinTools } from './tools/checkinTools';
 import { createStateTools } from './tools/stateTools';
 import { createVaultTools } from './tools/vaultTools';
 import { readUserProfileMarkdown } from './userProfile';
@@ -150,6 +151,7 @@ export function createMcpToolRegistry(deps: Omit<KairosMcpDeps, 'authToken' | 'n
     };
   });
   registry.registerAll(stateTools);
+  registry.registerAll(createCheckinTools(deps.vaultDir, deps.calendarProvider));
 
   // Read-only calendar view (never exposes calendar write/delete tools over MCP)
   registry.register({
