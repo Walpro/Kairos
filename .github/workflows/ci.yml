@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -167,28 +167,50 @@ jobs:
               with open(fake_restic, "w", encoding="utf-8") as f:
                   f.write(f'#!/bin/sh\necho "$@" >> "{args_log}"\nexit 0\n')
               os.chmod(fake_restic, os.stat(fake_restic).st_mode | stat.S_IEXEC)
+              open(args_log, "w", encoding="utf-8").close()
+              os.chmod(args_log, 0o666)
+
+              status_path = os.path.join(proj, "vault", ".backup_status.json")
+
+              def assert_backup_result(expect_owner_uid=None):
+                  st = os.stat(status_path)
+                  assert stat.S_IMODE(st.st_mode) == 0o644, oct(st.st_mode)
+                  if expect_owner_uid is not None:
+                      assert st.st_uid == expect_owner_uid, (st.st_uid, expect_owner_uid)
+                  with open(status_path, "r", encoding="utf-8") as f:
+                      status = json.load(f)
+                  assert status["status"] == "ok", status
+                  assert status["targetScope"] == "local", status
+                  assert "lastSuccessIso" in status, status
+
+                  with open(args_log, "r", encoding="utf-8") as f:
+                      logged = f.read()
+                  assert f"--exclude {os.path.realpath(proj)}/.env" in logged, logged
+                  assert f"--exclude {os.path.realpath(proj)}/backups" in logged, logged
+                  assert f"--exclude {os.path.realpath(os.path.join(proj, 'custom-local-repo'))}" in logged, logged
 
               env = os.environ.copy()
               env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-              cmd = (
-                  ["/bin/bash", os.path.join(proj, "scripts", "backup.sh")]
-                  if os.geteuid() == 0
-                  else ["sudo", "-n", "env", f"PATH={env['PATH']}", "/bin/bash", os.path.join(proj, "scripts", "backup.sh")]
+              env["KAIROS_BACKUP_NO_SUDO"] = "1"
+              subprocess.run(
+                  ["/bin/bash", os.path.join(proj, "scripts", "backup.sh")],
+                  env=env,
+                  check=True,
+                  stdout=subprocess.DEVNULL,
               )
-              subprocess.run(cmd, env=env, check=True, stdout=subprocess.DEVNULL)
+              assert_backup_result(expect_owner_uid=os.geteuid())
 
-              with open(os.path.join(proj, "vault", ".backup_status.json"), "r", encoding="utf-8") as f:
-                  status = json.load(f)
-              assert status["status"] == "ok", status
-              assert status["targetScope"] == "local", status
-              assert "lastSuccessIso" in status, status
-
-              with open(args_log, "r", encoding="utf-8") as f:
-                  logged = f.read()
-              assert f"--exclude {os.path.realpath(proj)}/.env" in logged, logged
-              assert f"--exclude {os.path.realpath(proj)}/backups" in logged, logged
-              assert f"--exclude {os.path.realpath(os.path.join(proj, 'custom-local-repo'))}" in logged, logged
-          print("OK: backup.sh relative local scope, excludes, and atomic status JSON verified.")
+              if os.geteuid() != 0 and subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                  os.unlink(status_path)
+                  open(args_log, "w", encoding="utf-8").close()
+                  subprocess.run(
+                      ["sudo", "-n", "env", f"PATH={env['PATH']}", "/bin/bash", os.path.join(proj, "scripts", "backup.sh")],
+                      env=env,
+                      check=True,
+                      stdout=subprocess.DEVNULL,
+                  )
+                  assert_backup_result(expect_owner_uid=os.geteuid())
+          print("OK: backup.sh relative local scope, excludes, permissions, and atomic status JSON verified.")
           PY
 
       - name: Build kairos-agent Docker image

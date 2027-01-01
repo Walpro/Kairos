@@ -30,6 +30,15 @@ with open(out_path, "w", encoding="utf-8") as f:
     json.dump(obj, f)
     f.write("\n")
 PY
+  chmod 0644 "$tmp_file"
+  if [ "$(id -u)" -eq 0 ]; then
+    local vault_uid vault_gid
+    vault_uid="$(stat -c '%u' "$VAULT_DIR" 2>/dev/null || stat -f '%u' "$VAULT_DIR" 2>/dev/null || echo "")"
+    vault_gid="$(stat -c '%g' "$VAULT_DIR" 2>/dev/null || stat -f '%g' "$VAULT_DIR" 2>/dev/null || echo "")"
+    if [ -n "$vault_uid" ] && [ -n "$vault_gid" ]; then
+      chown "${vault_uid}:${vault_gid}" "$tmp_file" 2>/dev/null || true
+    fi
+  fi
   mv "$tmp_file" "$STATUS_FILE"
 }
 
@@ -42,10 +51,11 @@ on_error() {
 trap on_error ERR
 
 run_restic() {
-  if [ "$(id -u)" -eq 0 ]; then
-    restic "$@"
+  local restic_cmd="${RESTIC_BIN:-restic}"
+  if [ "$(id -u)" -eq 0 ] || [ "${KAIROS_BACKUP_NO_SUDO:-0}" = "1" ]; then
+    "$restic_cmd" "$@"
   else
-    sudo --preserve-env=RESTIC_PASSWORD,RESTIC_REPOSITORY,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,AWS_DEFAULT_REGION,AWS_SESSION_TOKEN restic "$@"
+    sudo --preserve-env=RESTIC_PASSWORD,RESTIC_REPOSITORY,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,AWS_DEFAULT_REGION,AWS_SESSION_TOKEN "$restic_cmd" "$@"
   fi
 }
 

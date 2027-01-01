@@ -225,7 +225,10 @@ import json, os, shutil, stat, subprocess, tempfile
 with tempfile.TemporaryDirectory(prefix="kairos-backup-test-") as tmp:
     proj = os.path.join(tmp, "proj")
     os.makedirs(os.path.join(proj, "scripts"))
-    os.makedirs(os.path.join(proj, "vault"))
+    vault_dir = os.path.join(proj, "vault")
+    os.makedirs(vault_dir)
+    if os.geteuid() == 0:
+        os.chown(vault_dir, 65534, 65534)
     bin_dir = os.path.join(tmp, "bin")
     os.makedirs(bin_dir)
     args_log = os.path.join(tmp, "restic_args.txt")
@@ -247,7 +250,12 @@ exit 0
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     subprocess.run(["/bin/bash", os.path.join(proj, "scripts", "backup.sh")], env=env, check=True, stdout=subprocess.DEVNULL)
 
-    with open(os.path.join(proj, "vault", ".backup_status.json"), "r", encoding="utf-8") as f:
+    status_path = os.path.join(vault_dir, ".backup_status.json")
+    st = os.stat(status_path)
+    assert stat.S_IMODE(st.st_mode) == 0o644, oct(st.st_mode)
+    if os.geteuid() == 0:
+        assert st.st_uid == 65534 and st.st_gid == 65534, (st.st_uid, st.st_gid)
+    with open(status_path, "r", encoding="utf-8") as f:
         status = json.load(f)
     assert status["status"] == "ok", status
     assert status["targetScope"] == "local", status
