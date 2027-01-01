@@ -1,7 +1,7 @@
 {
   "name": "kairos-agent",
   "version": "2.0.0",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "description": "Kairos Personal Chief of Staff Agent",
   "main": "dist/index.js",
   "scripts": {

@@ -1,69 +1,188 @@
 # Kairos
 
-**"1Password for your personal AI context and life apps."**
+### Your personal AI Chief of Staff — stored in plain Markdown, powered by any model, shared across every tool you use.
 
-Use any AI model and any email/calendar today; switch either tomorrow without losing a single memory, preference, or commitment.
+**Stop re-explaining your life, goals, and projects every time you switch AI apps — and stop handing cloud bots the keys to your inbox.**
 
-Kairos is a self-hosted, single-container personal chief of staff that keeps your durable memory in plain **Markdown** (`vault/`, Obsidian & Git friendly), enforces honest tool execution via **code-level verified receipts**, and bridges **Telegram**, **Desktop MCP** (Antigravity, Claude Desktop, Cursor), **read-only IMAP email forwarding**, and **open calendar standards**.
+Kairos runs in **one local Docker container** on top of a plain **Markdown folder** (Obsidian & Git ready). It briefs you at **07:00**, turns messy PDFs, photos, voice notes, and forwarded emails into **1-tap actions**, checks in on your goals at **21:00**, and gives **Claude Desktop, Cursor, Antigravity, Telegram, and its built-in Web App** one shared, permanent memory.
+
+[**Try It in 60 Seconds**](#try-it-in-60-seconds) · [**See It in Action**](#what-kairos-actually-does-in-30-seconds) · [**Why Kairos?**](#why-kairos) · [**Connect Claude & Cursor (MCP)**](#one-memory-across-claude-cursor-and-antigravity) · [**Security Model**](#built-for-paranoid-self-hosters)
 
 ---
 
-## Architecture
+## What Kairos Actually Does (in 30 Seconds)
+
+### 1. Drop any messy file, voice note, or forwarded email — confirm in 1 tap (with proof it ran)
+Toss a flight PDF into the Web App, share a screenshot from your phone, send a voice note on Telegram, or forward an email. Kairos extracts untrusted files inside a **zero-tool sandbox** (a malicious PDF or email physically cannot touch your vault) and proposes a clean 1-tap card:
+
+```text
+📄 PDF Proposal #14
+Lufthansa Booking — Berlin → Lisbon (Jan 18)
+
+Flight LH1178 departs BER at 09:40. Hotel check-in opens at 15:00.
+
+Planned actions:
+• 📝 Vault note: 02-Travel/2027-01-Lisbon.md
+• 📥 Inbox: Check in online 24h before LH1178
+• 🔔 Reminder (Jan 17, 09:40): Check in for Lisbon flight
+• 📌 Briefing (2027-01-18): Flight LH1178 BER → LIS at 09:40
+
+[ ✅ Save All ]   [ 📥 Inbox Only ]   [ 🗑 Ignore ]
+```
+
+Tap **`✅ Save All`** from your browser or phone. Kairos commits the changes atomically and appends a **code-verified receipt** — AI models cannot fake this block (forged receipts are stripped automatically):
+
+```text
+──────────────
+✅ Verified Actions:
+• Created vault/02-Travel/2027-01-Lisbon.md
+• Added 1 item to vault/Inbox.md
+• Scheduled reminder #9 for 2027-01-17 09:40
+```
+
+### 2. A 07:00 Briefing & 21:00 Check-In that adapt when your day gets slammed
+At **07:00**, Kairos reads your calendar, reminders, `Inbox.md`, and `09-Goals/Goals.md` — automatically suggesting a **Minimum Viable Dose** on packed calendar days (and delivering a deterministic offline briefing even if every AI provider is down). At **21:00**, you get a 5-second checklist that stays completely quiet if you already finished everything:
+
+```text
+🌙 Check-in · Tue, Jan 14
+1/3 done — tap what you did today.
+💡 Packed calendar today — a 15m brisk walk counts as your Minimum Viable Dose.
+
+[ ✅ Protect 60m deep work · 6/48 ]
+[ ⬜ 40m outdoor walk · 4/36 ]
+[ ⬜ 20m skill practice · 8/60 ]
+[ ✅ All done ]        [ ⋯ More ]
+```
+
+Every tap writes clean, human-readable Markdown straight to `vault/09-Goals/Checkins.md`.
+
+### 3. Open Claude Desktop, Cursor, or Antigravity — they already know your context
+Stop pasting background docs into new chats. Point your desktop AI apps at Kairos's local `/mcp` endpoint and they immediately share your exact `vault/`, `Inbox.md`, reminders, check-ins, and read-only calendar — while profile updates to `USER.md` still require your explicit 1-tap approval.
+
+---
+
+## Try It in 60 Seconds
+
+**No `.env` editing. No terminal wizard required. Telegram is optional.**
+
+All you need is **Docker Desktop** (Mac/Windows) or **Docker Engine with Compose v2** (Linux) and **any AI model** — a free Google Gemini key, OpenAI, OpenRouter, or **100% local Ollama**.
+
+### 1. Launch Kairos
+Download or clone this repo, then start it:
+- **macOS:** Double-click **[`Start Kairos.command`](Start%20Kairos.command)**
+- **Windows:** Double-click **[`Start Kairos.bat`](Start%20Kairos.bat)**
+- **Linux / Terminal:**
+  ```bash
+  git clone https://github.com/Walpro/Kairos.git
+  cd Kairos
+  ./start.sh
+  ```
+
+### 2. Click through the 3-step Browser Setup (`http://127.0.0.1:8787` opens automatically)
+1. **Connect Your AI** — Pick Gemini, OpenAI, OpenRouter, or Local Ollama, paste your key, and click **Test AI Connection**.
+2. **Choose Your Markdown Vault & Goals** — Create a fresh `./vault` or point Kairos at your existing **Obsidian folder** (`VAULT_HOST_PATH`), and pick your starter goals.
+3. **Optional Telegram Lock** — Connect a personal Telegram bot locked to your numeric user ID, or skip straight to the built-in **Web App**.
+
+### 3. Three things to test in your first 2 minutes
+- **Drop a PDF, screenshot, or voice note** into the **Dropzone** tab → tap **`✅ Save All`** and see the new Markdown file appear inside your vault on disk.
+- **Open Check-In** (or send `/checkin` on Telegram) → tap off a goal and inspect `vault/09-Goals/Checkins.md` in any text editor or Obsidian.
+- **Hot-swap models live in Settings** → switch from Gemini to OpenRouter or local Ollama with **zero Docker restart** and zero lost conversation history.
+
+---
+
+## Why Kairos?
+
+| | Cloud AI Memory *(ChatGPT / Claude / Gemini)* | Typical DIY "Agent" Repos | **Kairos** |
+|---|---|---|---|
+| **Where memory lives** | Locked inside one vendor's cloud | Custom vector DBs or opaque JSON | **Plain Markdown folder (`vault/`, Obsidian & Git friendly)** |
+| **Switch AI models tomorrow** | Start over from scratch | Breaks tool & reasoning history | **Hot-swap Gemini, OpenAI, OpenRouter, Mistral, or Ollama mid-chat** |
+| **Did the action actually run?** | Can hallucinate *"Done!"* | Unverified LLM prose | **Code-enforced `✅ Verified Actions:` receipts + SQLite audit ledger** |
+| **Untrusted PDFs & emails** | Broad workspace access | Prompt injection can trigger tools | **Parsed with zero tools (`functionDeclarations: []`) + 1-tap human gate** |
+| **Blast radius** | Full account lock-in | Often binds `0.0.0.0` or shell tools | **`127.0.0.1` / Tailscale only, zero shell tool, read-only IMAP (zero SMTP)** |
+
+---
+
+## Plug Into Your Stack, Swap Anything Tomorrow
+
+| Layer | Supported Today |
+|---|---|
+| **AI Models (`LLM_CHAIN`)** | **Google Gemini**, **OpenAI**, **OpenRouter**, **Mistral EU**, and **Local Ollama** — automatic cross-vendor chat/tool history translation, an 11-tool `@core` profile for small 3B–8B local models, and an in-browser / CLI sandbox benchmark (`eval:model`). |
+| **Daily Surfaces** | Installable **`:8787` PWA Web App** (*Chat, Dropzone, Morning Briefing, Check-In, Trust Timeline, Settings*), **iOS/Android Share Sheet & Apple Shortcuts**, **Telegram Bot** *(optional)*, and **Desktop MCP**. |
+| **Calendars (`CALENDAR_BACKEND`)** | Two-way **CalDAV** (*Apple iCloud, Fastmail, Nextcloud, Radicale, Baikal*), read-only **`.ics`** feeds, **Google Calendar** ([setup guide](docs/google_credentials_setup.md)), or **`none`** *(default)*. |
+| **Email Dropbox** | Optional **"Forward-to-Kairos"** read-only **`IMAP`** poller (*Fastmail, Proton Bridge, Posteo, Gmail*) with **zero `SMTP` send capability** — Kairos can process emails you forward to it, and can *never* send an email as you. |
+| **Vault & Backups** | Plain Markdown (`SOUL.md`, `USER.md`, `Inbox.md`, `09-Goals/`) + encrypted **Restic** backups to local disk, `sftp:`, `s3:` (*Cloudflare R2, Backblaze, Hetzner*), or `rclone:` — with honest `local-only` vs. `offsite` badges in `/status` and briefings. |
+
+---
+
+## One Memory Across Claude, Cursor, and Antigravity
+
+Copy your ready-made MCP snippet with one click from **Settings** in the Kairos Web App (or paste this into Claude Desktop, Cursor, or Antigravity):
+
+```json
+{
+  "mcpServers": {
+    "kairos": {
+      "url": "http://127.0.0.1:8787/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_MCP_AUTH_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+- **Shared immediately:** Vault notes, `Inbox.md`, reminders, daily goal check-ins (`getDailyCheckinStatus`, `saveDailyCheckin`), read-only calendar events, and the `action_ledger` audit trail.
+- **Still protected:** `/mcp` runs strictly on `127.0.0.1` or your private Tailscale IP, exposes zero web-fetch or calendar-delete tools, and still requires explicit 1-tap approval on Web or Telegram before altering `USER.md`.
+
+---
+
+## How It Fits Together
 
 ```text
   ┌─────────────────────────────────────────────────────────────────────┐
-  │  Top Plug — Any AI Model (LLM_CHAIN)                                │
-  │  Gemini  •  OpenAI / OpenRouter / Mistral EU  •  Local Ollama       │
+  │  Any AI Model (Hot-Swappable LLM_CHAIN)  +  Desktop Apps (/mcp)     │
+  │  Gemini • OpenAI • OpenRouter • Mistral • Local Ollama • Cursor     │
   └───────────────────────────────┬─────────────────────────────────────┘
-                                  │  Canonical History Translator +
-                                  │  core / full Tool Profiles
+                                  │  Cross-Vendor History Translator
+                                  │  + Verified Tool Profiles (@core / full)
   ┌───────────────────────────────▼─────────────────────────────────────┐
-  │  Middle Layer — Kairos (What You Permanently Own)                   │
+  │  Kairos Local Container (127.0.0.1 / Tailscale Only — What You Own) │
   │  • Plain Markdown Vault (SOUL.md, USER.md, Inbox.md, 09-Goals/)     │
-  │  • SQLite Ledger (reminders, agenda, action_ledger, pending_actions)│
-  │  • Out-of-band "✅ Verified Actions:" Receipts + Anti-Spoofing      │
+  │  • Built-in PWA Web App (:8787) + Optional Telegram Bot             │
+  │  • SQLite Trust Ledger + Code-Verified "✅ Verified Actions:"       │
   └──────────┬────────────────────┬────────────────────┬────────────────┘
              │                    │                    │
   ┌──────────▼──────────┐ ┌───────▼─────────┐ ┌────────▼────────────────┐
-  │ Calendar Backends   │ │ Email Dropbox   │ │ Encrypted Backups       │
-  │ none | ics | caldav │ │ Read-only IMAP  │ │ Restic (local / sftp:   │
-  │ | google            │ │ (zero SMTP!)    │ │ / s3: / rclone:)        │
+  │ Open Calendars      │ │ Email Dropbox   │ │ Encrypted Backups       │
+  │ CalDAV • .ics •     │ │ Read-only IMAP  │ │ Restic (local / sftp:   │
+  │ Google • or none    │ │ (zero SMTP!)    │ │ / s3: / rclone:)        │
   └─────────────────────┘ └─────────────────┘ └─────────────────────────┘
 ```
 
-- **Front doors:** Telegram Bot (fail-closed allowlist) + Authenticated local/Tailscale MCP Server (`/mcp`).
+---
+
+## Built for Paranoid Self-Hosters
+
+Security rules in Kairos are enforced **in code**, not prompt instructions (full details in **[SECURITY.md](SECURITY.md)**):
+
+1. **Zero public ports:** `docker-compose.yml` binds exclusively to `127.0.0.1` (and optional private Tailscale `100.64.0.0/10` via git-ignored `docker-compose.override.yml`) — **never `0.0.0.0`**.
+2. **Zero shell tool & strict vault confinement:** No bash/exec tool exists. Every file read/write resolves through `safeVaultPath()`, blocking path traversal, dotfiles, and symlink escapes.
+3. **Zero-tool untrusted ingestion:** PDFs, photos, voice notes, and forwarded emails run with `functionDeclarations: []` into SQLite `pending_actions`. Nothing touches `vault/` or reminders until you tap confirm.
+4. **Anti-spoofing receipts:** LLM-forged `Verified Actions:` blocks are stripped from replies and chat history; real receipts are generated in code only after confirmed mutations and logged to `action_ledger`.
+5. **Fail-closed auth & CSRF/CSP web hardening:** Empty `ALLOWED_TELEGRAM_USER_IDS` authorizes **nobody**; the `:8787` Web App enforces timing-safe auth, `HttpOnly; SameSite=Strict` cookies, CSRF tokens, rate limiting, and strict `default-src 'self'` CSP.
+6. **DNS-pinned SSRF & secret scrubbing:** External fetches validate and pin resolved IPs (blocking loopback, LAN, metadata, and Tailscale targets), while runtime errors and `/status` redact tokens, keys, and passwords automatically.
 
 ---
 
-## 5-Minute Quickstart (No CLI Needed)
-
-### Prerequisites
-- **Docker Desktop** (Mac / Windows) or **Docker Engine with Compose v2** (Linux)
-- A **Telegram** account (optional — you can also run Kairos purely in your browser)
-- Any **AI API key** (Google Gemini free starter key, OpenAI, OpenRouter, or local Ollama)
-
-### 1. Download Kairos & double-click to launch
-Download (or clone) this repo, then launch it:
-- **macOS:** Double-click **`Start Kairos.command`**
-- **Windows:** Double-click **`Start Kairos.bat`**
-- **Linux:** Run **`./start.sh`** (or `npm start`)
-
-On first run, Kairos opens a **Guided 3-Step Setup Wizard** right in your browser (`http://127.0.0.1:8787`):
-1. **Connect Your AI** — Pick Gemini, OpenAI, OpenRouter, or Local Ollama, paste your key, and click **Test AI Connection**.
-2. **Connect Telegram** *(optional)* — Follow the inline links to `@BotFather` and `@userinfobot`, click **Verify Bot**, and lock the bot to your numeric Telegram ID.
-3. **Vault & 2027 Goals** — Create a fresh Obsidian-ready `./vault` or point Kairos at your existing Obsidian folder (`VAULT_HOST_PATH`), add your 2027 goals, and click **Finish & Start Kairos**.
-
-### 2. Start using Kairos
-- **Telegram:** Click **Open Telegram Bot**, tap **Start**, then send **`/checkin`** to try your 2027 daily checklist (or `/status` anytime).
-- **Web App / Control Panel:** Click **Open Kairos Web App** — your browser signs in automatically to the **installable PWA Companion** (**Chat**, **Dropzone & 1-Tap Approvals**, **Morning Briefing**, **Check-In**, **Trust Timeline**, and **Settings**).
+## Power-User & Ops Reference
 
 <details>
-<summary><strong>Advanced: Headless CLI / Remote Server / Tailscale</strong></summary>
+<summary><strong>Headless Server Setup, Tailscale & External Obsidian Vault (<code>VAULT_HOST_PATH</code>)</strong></summary>
 
-For headless servers without a browser, use the CLI wizard:
+For headless Linux servers without a local browser, run the non-interactive CLI setup (runs inside Docker with `--network=none` if Node.js isn't installed on the host):
 ```bash
-git clone <YOUR_REPO_URL>
-cd kairos
+git clone https://github.com/Walpro/Kairos.git
+cd Kairos
 ./scripts/setup.sh --non-interactive \
   --bot-token "<TOKEN>" \
   --allowed-users "123456789" \
@@ -72,9 +191,9 @@ cd kairos
   --llm-chain "ollama:qwen2.5:3b-instruct-q4_K_M@core" \
   --enable-mcp
 ```
-Or re-open the guided browser wizard anytime with `./start.sh --setup` (or `npm run setup:web`).
+Re-open the guided browser wizard anytime with `./start.sh --setup` (or `npm run setup:web`).
 
-**Publishing ports on Tailscale (`100.64.0.0/10`):** `docker-compose.yml` binds strictly to `127.0.0.1` by default (never `0.0.0.0`) so it works out of the box on any machine. To also expose Kairos on your own Tailscale IP, create a git-ignored `docker-compose.override.yml`:
+**Publishing on Tailscale (`100.64.0.0/10`):** To access the PWA, Share Sheet Dropzone, and `/mcp` across your private Tailnet while keeping `docker-compose.yml` strictly on `127.0.0.1`, create a git-ignored `docker-compose.override.yml`:
 ```yaml
 services:
   kairos-agent:
@@ -83,119 +202,54 @@ services:
 ```
 Then run `docker compose up -d kairos-agent`.
 
-**Separating personal data from Git:** Your `.env`, `docker-compose.override.yml`, and default `./vault` are all git-ignored. Point `VAULT_HOST_PATH` in `.env` at any folder outside the repo (for example `/home/you/obsidian-vault`) for complete physical separation.
+**Physical separation of personal data:** `.env` (`0600`), `docker-compose.override.yml`, and `./vault` are all git-ignored. Set `VAULT_HOST_PATH=/path/to/your/obsidian-vault` in `.env` to keep your notes completely outside the repository directory.
+
+</details>
+
+<details>
+<summary><strong>Multi-Model Fallback Chains (<code>LLM_CHAIN</code>) & Sandbox Benchmarking (<code>eval:model</code>)</strong></summary>
+
+Chain cloud and local models in `.env` (or hot-swap them from the Web App **Settings** tab):
+```env
+LLM_CHAIN=gemini-3.5-flash-lite,openai:gpt-4o-mini,ollama:qwen2.5:3b-instruct-q4_K_M@core
+```
+- Append `@core` (or set `LLM_TOOL_PROFILE=core`) to restrict smaller local models to the safe 11-tool core subset, enforced both in tool declarations and at runtime.
+- `GEMINI_API_KEY` is completely optional when using `openai:*` or `ollama:*` targets.
+- Benchmark any model non-destructively against 5 golden checks in an isolated temp vault + `:memory:` SQLite sandbox:
+  ```bash
+  npm run eval:model
+  # Or benchmark a specific model target:
+  docker compose exec -T kairos-agent npm run eval:model -- --target ollama:qwen2.5:3b-instruct-q4_K_M@core
+  ```
+
+</details>
+
+<details>
+<summary><strong>Phone Share Sheet API, Encrypted Backups & Air-Gapped Verification</strong></summary>
+
+- **Apple Shortcuts / iOS & Android Share Sheet:** `POST http://<127.0.0.1-or-tailscale-ip>:8787/api/dropzone` with `Authorization: Bearer <MCP_AUTH_TOKEN>` (accepts `multipart/form-data`, JSON+base64, or raw file body up to 15 MiB) to queue 1-tap proposals from any app on your phone.
+- **Encrypted Restic Backups:**
+  ```bash
+  npm run backup
+  ```
+  Supports local paths, `sftp:`, `s3:`, and `rclone:` targets (excludes `.env` secrets automatically).
+- **Hermetic Verification & Zero-Downtime Deploy:**
+  ```bash
+  npm run verify   # Hook self-tests, secret scan, zero-public-port scan, build, and --network=none test suite
+  npm run deploy   # Verified build + container cutover + local /health probe
+  ```
+  See **[CONTRIBUTING.md](CONTRIBUTING.md)** for contributor guidelines and testing rules.
 
 </details>
 
 ---
 
-## Four Core Daily Loops
-
-1. **07:00 Outage-Proof Morning Briefing (With Today's Relevant Goals)**
-   - Unites calendar events, scheduled briefing agenda items, due reminders, open `Inbox.md` items, `09-Goals/Goals.md` (scored by today's calendar load/keywords, weekly quota, and rolling 7d/28d momentum from `09-Goals/Checkins.md`, suggesting Minimum Viable Doses on busy days), `USER.md`, and honest backup status (`local-only` vs `offsite`).
-   - If every configured LLM is down, Kairos still delivers a deterministic fallback briefing.
-
-2. **21:00 Closed-Loop Evening Check-In (Checklist + Comments)**
-   - Configured via `EVENING_CHECKIN_TIME` (default `21:00` in `TIMEZONE`, hot-reloadable in Settings, or `off` to disable).
-   - Smart-quiet: skips silently if no active goals exist in `09-Goals/` or if every relevant goal for today is already checked off.
-   - Delivers an interactive Telegram `/checkin` inline toggle checklist and a dedicated **Check-In** tab in the `:8787` PWA (with per-item comments and a day-level evening note). Everything commits atomically to plain Markdown (`vault/09-Goals/Checkins.md`) with verified `action_ledger` receipts.
-
-3. **<10-Second 1-Tap Dropzone (PWA / Share Sheet + Telegram + Forward-to-Kairos Email)**
-   - Send or forward any **PDF, photo, voice note, audio clip, text note, or forwarded email** via the **installable PWA**, **Apple Shortcuts / iOS & Android Share Sheet** (`POST /api/dropzone` with `Authorization: Bearer <MCP_AUTH_TOKEN>`, multipart, JSON+base64, or raw file body), **Telegram**, or **read-only IMAP**.
-   - Untrusted content is parsed with **`functionDeclarations: []` (zero tools)** into a JSON proposal card stored in SQLite `pending_actions`.
-   - Tap `[✅ Save All]`, `[📥 Inbox Only]`, or `[🗑 Ignore]` on *any* surface — atomic commits survive restarts, reject double-taps across surfaces, and clear sibling Telegram buttons best-effort.
-   - Enable optional read-only `IMAP` polling (`IMAP_HOST`, `IMAP_USER`, `IMAP_PASSWORD`) to process forwarded emails with a persistent `UID`/`UIDVALIDITY` watermark and **zero SMTP send capability**.
-
-4. **Cross-AI Desktop Continuity (`/mcp`)**
-   - Set a 16+ character `MCP_AUTH_TOKEN` (auto-generated by `setup --enable-mcp`) and restart Kairos.
-   - Point Claude Desktop, Cursor, or Antigravity at `http://127.0.0.1:8787/mcp` (or your Tailscale IP) with `Authorization: Bearer <MCP_AUTH_TOKEN>`:
-     ```json
-     {
-       "mcpServers": {
-         "kairos": {
-           "url": "http://127.0.0.1:8787/mcp",
-           "headers": {
-             "Authorization": "Bearer <YOUR_MCP_AUTH_TOKEN>"
-           }
-         }
-       }
-     }
-     ```
-   - MCP clients share your exact `vault/`, `USER.md` (writes still require explicit 1-tap approval on PWA or Telegram), Inbox, reminders, daily check-ins (`getDailyCheckinStatus`, `saveDailyCheckin`), read-only calendar, and `action_ledger`.
-
----
-
-## Multi-Model Router (`LLM_CHAIN`) & Model Readiness Eval
-
-Switch vendors or mix cloud + local models in `.env` — Kairos automatically translates history across Gemini (preserving `thoughtSignature`), OpenAI-compatible APIs, and Ollama (stripping internal thought parts and matching deterministic `tool_call_id`s):
-
-```env
-LLM_CHAIN=gemini-3.5-flash-lite,openai:gpt-4o-mini,ollama:qwen2.5:3b-instruct-q4_K_M@core
-```
-
-- Use `@core` or `LLM_TOOL_PROFILE=core` to expose only the 11-tool safe subset for smaller local models (enforced both in tool declarations and at runtime).
-- `GEMINI_API_KEY` is completely optional when an `openai:*` or `ollama:*` model is configured.
-- Benchmark any model safely against an isolated temp vault + `:memory:` SQLite sandbox:
-  ```bash
-  npm run eval:model
-  # or test a specific target:
-  docker compose exec -T kairos-agent npm run eval:model -- --target ollama:qwen2.5:3b-instruct-q4_K_M@core
-  ```
-
----
-
-## Calendar Backends
-
-Configure `CALENDAR_BACKEND` in `.env`:
-- `none` — cleanly disabled (default); use reminders and briefing agenda instead
-- `ics` — read-only comma-separated HTTPS/webcal feeds (`ICS_URLS`) with RRULE expansion, DNS-pinned fetch, 5 MiB cap, and stale-cache fallback
-- `caldav` — two-way `tsdav` sync (`CALDAV_URL`, `CALDAV_USERNAME`, `CALDAV_PASSWORD`) for Nextcloud, Radicale, Baikal, Fastmail, or iCloud (exact-origin lock, DNS-pinned HTTPS, CRLF-safe RFC 5545 CRUD; MCP remains read-only)
-- `google` — optional Google Calendar OAuth2 ([docs/google_credentials_setup.md](docs/google_credentials_setup.md))
-
----
-
-## Security Architecture (Non-Negotiable Invariants)
-
-1. **Fail-closed Telegram auth:** `ALLOWED_TELEGRAM_USER_IDS` is enforced as the very first Telegraf middleware; empty config authorizes nobody.
-2. **Single vault path guard:** Every vault read/write passes through `safeVaultPath()` (blocks traversal, dotfiles, `reminders.json`, and symlink escapes).
-3. **Strict SSRF & transport guards:** External fetches validate and pin resolved DNS IPs, block private/loopback/metadata/Tailscale/octal-IPv4 targets, forbid TLS downgrades, and enforce strict streaming byte caps.
-4. **Zero public ports:** `docker-compose.yml` binds host ports exclusively to `127.0.0.1` and Tailscale (`100.x.y.z`), never `0.0.0.0`.
-5. **No secrets in git or logs:** Secret scrubbing redacts API keys, tokens, passwords, and `Basic`/`Bearer`/`LOGIN` headers across errors and `/status`.
-6. **Local-only `/health`:** Probes only local SQLite `ping()` and `/vault` existence.
-
-Additional defenses:
-- **Zero-tool untrusted ingestion:** PDFs, photos, voice notes, and emails run with `functionDeclarations: []`.
-- **Anti-spoofing receipts:** LLM-forged `Verified Actions:` blocks are stripped from replies and stored history; genuine tool receipts are appended in code and persisted to `action_ledger`.
-- **Explicit 1-tap approval:** Protected profile facts (`USER.md`) and Dropzone items require tapping an inline Telegram button before touching your vault.
-
----
-
-## Backups & Verification
-
-Run encrypted Restic backups (local disk, `sftp:`, `s3:`, or `rclone:`):
-```bash
-npm run backup
-```
-Local-disk repositories are honestly labeled `(local-only, ...)` in `/status` and `/briefing` so you never confuse same-disk backups with offsite disaster recovery.
-
-Run the hermetic verification gate (hook self-tests, secret scan, zero-public-port scan, backup smoke test, Docker build, and air-gapped `--network=none` test suite):
-```bash
-npm run verify
-```
-
-Deploy safely with automated `/health` cutover:
-```bash
-npm run deploy
-```
-
----
-
 ## Managed EU-Hosted Waitlist
 
-Prefer not to maintain a VPS, backups, or your own forwarding mail alias? Follow the EU-hosted single-tenant waitlist discussion at [https://github.com/kairos-os/kairos/discussions](https://github.com/kairos-os/kairos/discussions) (isolated container per user, zero shared memory, same open-source core engine).
+Want Kairos without running Docker, backups, or a forwarding mail alias yourself? Join the single-tenant EU-hosted waitlist discussion at **[github.com/kairos-os/kairos/discussions](https://github.com/kairos-os/kairos/discussions)** — isolated container per user, zero shared memory, powered by this exact open-source engine.
 
 ---
 
 ## License
 
-MIT
+[Apache-2.0](LICENSE)
