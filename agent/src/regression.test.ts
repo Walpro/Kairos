@@ -170,9 +170,16 @@ import {
 import {
   formatEnvAssignment,
   parseSetupCliArgs,
+  renderStarterGoalsMarkdown,
   runKairosSetup,
   seedVaultTemplates,
 } from './setup';
+import {
+  SETUP_WIZARD_CSS,
+  SETUP_WIZARD_HTML,
+  SETUP_WIZARD_JS,
+  createSetupWizardServer,
+} from './setupWizard';
 import {
   buildUserProfileCallbackData,
   commitUserProfileDecision,
@@ -11465,5 +11472,389 @@ test('S12c UX: minimal main card, short labels, progressive disclosure (More/Pro
   } finally {
     db.close();
     cleanup();
+  }
+});
+
+test('Setup Wizard Unit & E2E: renderStarterGoalsMarkdown, external VAULT_HOST_PATH seeding, strict-CSP hygiene, and full browser wizard flow', async () => {
+  // 1. Starter goals renderer produces parseVaultGoals-compatible structured Markdown and sanitizes injection
+  const md = renderStarterGoalsMarkdown({
+    vision: '  ## Build steady\n| energy & focus  ',
+    goals: [
+      { title: 'Exercise or walk | evil', cadence: '3/week', mvd: '15m walk\n# hacked' },
+      { title: 'Exercise or walk | evil', cadence: 'daily', mvd: '5m stretch' },
+      { title: '- [ ] Read 20 min', cadence: 'weekdays', mvd: '5 pages' },
+      { title: '   ', cadence: 'weekly', mvd: 'ignored' },
+    ],
+  });
+  assert.doesNotMatch(md, /^# hacked/m);
+  assert.doesNotMatch(md, /\| evil \|/);
+  const parsedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-setup-goals-'));
+  try {
+    const goalsDir = path.join(parsedDir, '09-Goals');
+    fs.mkdirSync(goalsDir, { recursive: true });
+    fs.writeFileSync(path.join(goalsDir, 'Goals.md'), md, 'utf8');
+    const parsed = parseVaultGoals(parsedDir);
+    assert.equal(parsed.goals.length, 3);
+    assert.equal(parsed.goals[0].targetCount, 3);
+    assert.equal(parsed.goals[1].id !== parsed.goals[0].id, true, 'ids must be unique');
+    assert.equal(parsed.goals[2].targetKind, 'weekdays');
+    assert.equal(parsed.goals[2].targetCount, 5);
+    assert.match(parsed.visionText || '', /Build steady/);
+  } finally {
+    fs.rmSync(parsedDir, { recursive: true, force: true });
+  }
+
+  // 2. External VAULT_HOST_PATH preserves existing Obsidian files while seeding missing starter files
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-setup-proj-'));
+  const extVault = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-setup-extvault-'));
+  try {
+    const existingNote = '# My Existing Obsidian Note\n';
+    fs.writeFileSync(path.join(extVault, 'USER.md'), existingNote, 'utf8');
+
+    const res = await runKairosSetup({
+      projectDir: projDir,
+      nonInteractive: true,
+      logFn: () => {},
+      customGoalsMarkdown: md,
+      answers: {
+        vaultHostPath: extVault,
+        eveningCheckinTime: '20:30',
+        enableMcp: true,
+      },
+    });
+    const envObj = dotenv.parse(fs.readFileSync(res.envPath, 'utf8'));
+    assert.equal(envObj.VAULT_HOST_PATH, extVault);
+    assert.equal(envObj.EVENING_CHECKIN_TIME, '20:30');
+    assert.equal(fs.readFileSync(path.join(extVault, 'USER.md'), 'utf8'), existingNote);
+    assert.equal(fs.existsSync(path.join(extVault, '09-Goals', 'Goals.md')), true);
+    assert.equal(parseVaultGoals(extVault).goals.length, 3);
+    assert.equal(res.preservedVaultFiles.some((f) => f.endsWith('/USER.md')), true);
+    assert.equal(res.createdVaultFiles.length, 3);
+
+    // Default relative ./vault inDocker=false still creates 4 files
+    const defProj = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-setup-def-'));
+    try {
+      const defSeed = seedVaultTemplates(defProj);
+      assert.equal(defSeed.createdVaultFiles.length, 4);
+    } finally {
+      fs.rmSync(defProj, { recursive: true, force: true });
+    }
+
+    // inDocker=true with external vault path writes .kairos_seed_goals.md for host launcher
+    const dockerProj = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-setup-docker-'));
+    try {
+      const dockerSeed = seedVaultTemplates(dockerProj, {
+        vaultHostPath: '/Users/alex/Obsidian',
+        customGoalsMarkdown: md,
+        inDocker: true,
+      });
+      assert.equal(dockerSeed.createdVaultFiles.length, 0);
+      assert.equal(fs.readFileSync(path.join(dockerProj, '.kairos_seed_goals.md'), 'utf8'), md);
+    } finally {
+      fs.rmSync(dockerProj, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(projDir, { recursive: true, force: true });
+    fs.rmSync(extVault, { recursive: true, force: true });
+  }
+
+  // 3. Static asset strict-CSP & DOM hygiene checks
+  for (const [label, src] of [
+    ['SETUP_WIZARD_HTML', SETUP_WIZARD_HTML],
+    ['SETUP_WIZARD_CSS', SETUP_WIZARD_CSS],
+    ['SETUP_WIZARD_JS', SETUP_WIZARD_JS],
+  ]) {
+    assert.doesNotMatch(src, /\.innerHTML|\.outerHTML|insertAdjacentHTML|localStorage|sessionStorage/, label);
+  }
+  assert.doesNotMatch(SETUP_WIZARD_HTML, /\sstyle\s*=/i);
+  assert.doesNotMatch(SETUP_WIZARD_JS, /\.style\./);
+  assert.doesNotThrow(() => new vm.Script(SETUP_WIZARD_JS, { filename: 'setup.js' }));
+
+  // 4. Full browser flow against createSetupWizardServer on ephemeral port 0
+  const wizProj = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-wizard-e2e-'));
+  const wizVault = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-wizard-vault-'));
+  let completedPayload: any = null;
+  const wizard = createSetupWizardServer({
+    projectDir: wizProj,
+    port: 0,
+    nonce: 'setup-nonce-for-unit-testing-123456',
+    probeTelegramFn: async () => ({
+      ok: true,
+      botUsername: 'my_kairos_bot',
+      botName: 'My Kairos',
+      message: 'Connected to @my_kairos_bot (My Kairos)!',
+    }),
+    probeAiFn: async (input) => ({
+      ok: true,
+      modelUsed: input.provider === 'gemini' ? 'gemini-3.5-flash-lite' : 'openai:gpt-4o-mini',
+      message: 'AI responded! Ready to go.',
+    }),
+    onCompleted: (r) => {
+      completedPayload = r;
+    },
+  });
+
+  const reqRaw = (
+    method: string,
+    urlPath: string,
+    headers: Record<string, string> = {},
+    body?: string
+  ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: wizard.getPort(),
+          path: urlPath,
+          method,
+          headers: {
+            Host: `127.0.0.1:${wizard.getPort()}`,
+            ...headers,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () =>
+            resolve({
+              status: res.statusCode || 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString('utf8'),
+            })
+          );
+        }
+      );
+      req.on('error', reject);
+      if (body !== undefined) req.write(body);
+      req.end();
+    });
+
+  try {
+    await new Promise<void>((resolve) => wizard.server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${wizard.getPort()}`;
+
+    // Nonce query param issues HttpOnly SameSite=Strict cookie and redirects to /
+    const landing = await reqRaw('GET', `/?token=${wizard.nonce}`);
+    assert.equal(landing.status, 302);
+    assert.equal(landing.headers.location, '/');
+    const setCookie = String(landing.headers['set-cookie']?.[0] || '');
+    assert.match(setCookie, /kairos_setup_session=/);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+    assert.equal(landing.headers['content-security-policy'], CONTROL_PANEL_CSP);
+    const cookie = setCookie.split(';')[0];
+
+    const sessRes = await reqRaw('GET', '/api/setup/session', { Cookie: cookie });
+    assert.equal(sessRes.status, 200);
+    const sessJson = JSON.parse(sessRes.body);
+    assert.equal(sessJson.authenticated, true);
+    const csrf = sessJson.csrfToken;
+    assert.equal(typeof csrf, 'string');
+
+    const postHeaders = {
+      Cookie: cookie,
+      Origin: origin,
+      'Content-Type': 'application/json',
+      'X-Kairos-Csrf': csrf,
+    };
+
+    const tgRes = await reqRaw(
+      'POST',
+      '/api/setup/test-telegram',
+      postHeaders,
+      JSON.stringify({ botToken: 'dummy-bot-token' })
+    );
+    assert.equal(tgRes.status, 200);
+    assert.equal(JSON.parse(tgRes.body).botUsername, 'my_kairos_bot');
+
+    const aiRes = await reqRaw(
+      'POST',
+      '/api/setup/test-ai',
+      postHeaders,
+      JSON.stringify({ provider: 'gemini', apiKey: 'dummy-key' })
+    );
+    assert.equal(aiRes.status, 200);
+    assert.equal(JSON.parse(aiRes.body).ok, true);
+
+    const vaultCheck = await reqRaw(
+      'POST',
+      '/api/setup/check-vault',
+      postHeaders,
+      JSON.stringify({ vaultMode: 'existing', vaultPath: wizVault })
+    );
+    assert.equal(vaultCheck.status, 200);
+    assert.equal(JSON.parse(vaultCheck.body).ok, true);
+
+    const completeRes = await reqRaw(
+      'POST',
+      '/api/setup/complete',
+      postHeaders,
+      JSON.stringify({
+        provider: 'openai',
+        apiKey: 'dummy-openai-key',
+        model: 'gpt-4o-mini',
+        skipTelegram: false,
+        telegramBotToken: 'dummy-tg-bot-tok',
+        allowedTelegramUserIds: '987654321',
+        timezone: 'Europe/Berlin',
+        eveningCheckinTime: '21:15',
+        vaultMode: 'existing',
+        vaultPath: wizVault,
+        vision: 'Ship and stay healthy in 2027',
+        goals: [{ title: 'Morning run', cadence: '3/week', mvd: '10m jog' }],
+      })
+    );
+    assert.equal(completeRes.status, 200);
+    const completeJson = JSON.parse(completeRes.body);
+    assert.equal(completeJson.ok, true);
+    assert.equal(isMcpTokenConfigured(completeJson.mcpAuthToken), true);
+    assert.equal(completeJson.mcpAuthToken.length, 48);
+    assert.ok(completedPayload);
+
+    const envPath = path.join(wizProj, '.env');
+    assert.equal(fs.statSync(envPath).mode & 0o777, 0o600);
+    const writtenEnv = dotenv.parse(fs.readFileSync(envPath, 'utf8'));
+    assert.equal(writtenEnv.LLM_CHAIN, 'openai:gpt-4o-mini');
+    assert.equal(writtenEnv.OPENAI_API_KEY, 'dummy-openai-key');
+    assert.equal(writtenEnv.VAULT_HOST_PATH, wizVault);
+    assert.equal(writtenEnv.EVENING_CHECKIN_TIME, '21:15');
+    assert.equal(writtenEnv.ALLOWED_TELEGRAM_USER_IDS, '987654321');
+    assert.equal(parseVaultGoals(wizVault).goals[0].id, 'morning-run');
+  } finally {
+    await wizard.close();
+    fs.rmSync(wizProj, { recursive: true, force: true });
+    fs.rmSync(wizVault, { recursive: true, force: true });
+  }
+});
+
+test('Setup Wizard Security: loopback-only bind, Host/Origin/CSRF/auth guards, rate-limit 429, and 409 overwrite block', async () => {
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kairos-wizard-sec-'));
+  assert.throws(
+    () => createSetupWizardServer({ projectDir: projDir, bindHost: '0.0.0.0', nonce: 'security-nonce-value-123456' }),
+    /127\.0\.0\.1/
+  );
+
+  const wizard = createSetupWizardServer({
+    projectDir: projDir,
+    port: 0,
+    nonce: 'security-nonce-value-123456',
+  });
+
+  const reqRaw = (
+    method: string,
+    urlPath: string,
+    headers: Record<string, string> = {},
+    body?: string
+  ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: wizard.getPort(),
+          path: urlPath,
+          method,
+          headers: {
+            Host: `127.0.0.1:${wizard.getPort()}`,
+            ...headers,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () =>
+            resolve({
+              status: res.statusCode || 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString('utf8'),
+            })
+          );
+        }
+      );
+      req.on('error', reject);
+      if (body !== undefined) req.write(body);
+      req.end();
+    });
+
+  try {
+    await new Promise<void>((resolve) => wizard.server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${wizard.getPort()}`;
+
+    // DNS rebinding Host block
+    const badHost = await reqRaw('GET', '/', { Host: 'evil.example.com:8787' });
+    assert.equal(badHost.status, 403);
+
+    // Cross-site Fetch Metadata & Origin mismatch blocks
+    const xsite = await reqRaw('POST', '/api/setup/unlock', { 'Sec-Fetch-Site': 'cross-site' }, '{}');
+    assert.equal(xsite.status, 403);
+    const badOrigin = await reqRaw('POST', '/api/setup/unlock', { Origin: 'http://evil.example.com' }, '{}');
+    assert.equal(badOrigin.status, 403);
+
+    // Unauthenticated POST returns 401
+    const unauth = await reqRaw(
+      'POST',
+      '/api/setup/test-telegram',
+      { Origin: origin, 'Content-Type': 'application/json' },
+      '{}'
+    );
+    assert.equal(unauth.status, 401);
+
+    // 5 bad unlock attempts trigger 429 rate limit
+    for (let i = 0; i < 4; i++) {
+      const fail = await reqRaw(
+        'POST',
+        '/api/setup/unlock',
+        { Origin: origin, 'Content-Type': 'application/json' },
+        JSON.stringify({ token: `wrong-${i}` })
+      );
+      assert.equal(fail.status, 401);
+    }
+    const fifth = await reqRaw(
+      'POST',
+      '/api/setup/unlock',
+      { Origin: origin, 'Content-Type': 'application/json' },
+      JSON.stringify({ token: 'wrong-5' })
+    );
+    assert.equal(fifth.status, 429);
+
+    // Valid cookie session without matching CSRF returns 403; existing .env returns 409
+    const landing = await reqRaw('GET', `/?token=${wizard.nonce}`);
+    const cookie = String(landing.headers['set-cookie']?.[0] || '').split(';')[0];
+    const noCsrf = await reqRaw(
+      'POST',
+      '/api/setup/test-telegram',
+      { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
+      '{}'
+    );
+    assert.equal(noCsrf.status, 403);
+
+    const sess = JSON.parse((await reqRaw('GET', '/api/setup/session', { Cookie: cookie })).body);
+    fs.writeFileSync(path.join(projDir, '.env'), 'TIMEZONE=UTC\n', 'utf8');
+    const conflict = await reqRaw(
+      'POST',
+      '/api/setup/complete',
+      {
+        Cookie: cookie,
+        Origin: origin,
+        'Content-Type': 'application/json',
+        'X-Kairos-Csrf': sess.csrfToken,
+      },
+      JSON.stringify({ provider: 'gemini', apiKey: 'dummy', skipTelegram: true })
+    );
+    assert.equal(conflict.status, 409);
+
+    // parseSetupCliArgs supports --web, --web-port, --vault-path, --evening-checkin
+    const parsed = parseSetupCliArgs([
+      '--web',
+      '--web-port=8899',
+      '--vault-path=/tmp/my-vault',
+      '--evening-checkin=20:00',
+    ]);
+    assert.equal(parsed.options.web, true);
+    assert.equal(parsed.options.webPort, 8899);
+    assert.equal(parsed.options.answers?.vaultHostPath, '/tmp/my-vault');
+    assert.equal(parsed.options.answers?.eveningCheckinTime, '20:00');
+  } finally {
+    await wizard.close();
+    fs.rmSync(projDir, { recursive: true, force: true });
   }
 });

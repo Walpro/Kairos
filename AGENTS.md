@@ -44,7 +44,7 @@
 1. **Fail-closed Telegram auth:** `ALLOWED_TELEGRAM_USER_IDS` must remain the first Telegraf middleware in `bot.ts`. Empty/invalid env config authorizes **no one**. Never mutate `primary_chat_id` or state for unauthorized users.
 2. **Single path guard:** Every vault file operation must go through `safeVaultPath()` (blocks traversal, sibling prefix bypasses, symlinks escaping `/vault`, dotfiles like `.chat_id`/`.backup_status.json`, and `reminders.json`).
 3. **SSRF guard:** Every model-driven HTTP fetch must go through `safeFetchWebpage()` / `validateExternalUrl()` (blocks private, loopback, link-local, CGNAT/Tailscale, Docker bridge, single-label internal hostnames, and non-HTTP(S) schemes on both initial URL and redirects).
-4. **No public ports:** Host-published ports in `docker-compose.yml` must bind only to `127.0.0.1` and the Tailscale IP (`100.67.24.6`), never `0.0.0.0`.
+4. **No public ports:** Host-published ports in `docker-compose.yml` must bind only to `127.0.0.1` (and optional Tailscale `100.64.x.y` in git-ignored `docker-compose.override.yml`), never `0.0.0.0`.
 5. **No secrets in git or transcripts:** Never commit `.env`, read/dump `.env` values, or hardcode tokens/keys in source or test files.
 6. **Healthcheck independence:** `/health` checks only local dependencies (SQLite `ping()` and `/vault` existence). Do not call external APIs inside `/health`.
 

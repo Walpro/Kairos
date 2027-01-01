@@ -49,7 +49,7 @@ Single container (`kairos-agent`, Node 24, `node:sqlite`, TypeScript, zero front
 | Storage | `db.ts` | `KairosDb` (`node:sqlite` `DatabaseSync`), chat history, reminders, briefing runs, `action_ledger`, `pending_actions`, `runtime_settings`. |
 | UI & PWA | `controlPanel.ts`, `controlPanelUi.ts`, `pwaCompanion.ts`, `pwaUi.ts`, `pwaAssets.ts` | Zero-bundler strict-CSP web app (`Chat`, `Dropzone`, `Briefing`, `Check-In`, `Trust Timeline`, `Settings`), manifest, static-only SW, PNG icons. |
 | Calendar | `providers/calendar/{index,ics,caldav}.ts`, `google.ts` | `none \| ics \| caldav \| google`; exact-origin lock & CRLF-safe RFC 5545 CRUD for CalDAV. |
-| Onboarding | `setup.ts`, `vault.example/*` | Interactive/`--non-interactive` `0600` `.env` generator & 4-file starter vault seeder. |
+| Onboarding | `setup.ts`, `setupWizard.ts`, `vault.example/*`, `start.sh`, `Start Kairos.{command,bat}` | Interactive/`--non-interactive`/`--web` `0600` `.env` generator, loopback-only guided browser wizard (AI/Telegram probes, `VAULT_HOST_PATH`, 2027 goals builder), double-click launchers, & 4-file starter vault seeder. |
 
 ---
 
@@ -121,4 +121,6 @@ Single container (`kairos-agent`, Node 24, `node:sqlite`, TypeScript, zero front
 - **Telegram (`bot.ts`):** `allowedTelegramUserIds` middleware MUST remain first; `callback_data` ≤ 64 UTF-8 bytes (`briefing_fb:`, `up:`, `dz:`, `ci:{t,all,note,msmenu,ms,msd,back,fb,more,prog}:`); commands include `/checkin`, `/loop` (alias `/progress`), `/feedback`, `/cancel`; `TELEGRAM_COMMAND_MENU` (≤ 6, `setMyCommands` on launch in `delivery.ts`); avoid raw Markdown `_` unless `parse_mode` is set; cap message text ≤ 4096 chars.
 - **Check-in card UX contract (`S12c`):** views `main | more | milestones | progress`; main text ≤ 4 lines (no duplicated goal titles — buttons are the checklist, labelled with `shortLabel` from `short:` meta / `[slug]` / truncated title), exactly one secondary row (`✅ All done` + `⋯ More`, or `📝 Add note` + `⋯ More`), ≤ 1 `💡` nudge, feel row (`😌 Easy / 🪶 Minimum / 😤 Hard` = `smooth/mvd/friction`) only once after loop closes.
 - **Safety & Anti-Spoofing:** Strip forged `Verified Actions:` blocks via `stripSpoofedReceipts()` (`runtime.ts`); scrub errors via `supervisor.scrubError()`; avoid backtracking regexes on untrusted Markdown/input (use linear `indexOf` scanners).
+- **Compose & Vault separation:** `docker-compose.yml` binds strictly `127.0.0.1` and mounts `${VAULT_HOST_PATH:-./vault}:/vault`; host-specific Tailscale bindings live in git-ignored `docker-compose.override.yml`. `scripts/backup.sh` backs up external `VAULT_HOST_PATH` and excludes `.env`/`.backup_status.json`.
+- **Setup wizard (`setupWizard.ts`):** Must bind strictly `127.0.0.1`, enforce `CONTROL_PANEL_CSP` + `HttpOnly; SameSite=Strict` nonce cookie + `X-Kairos-Csrf` + Host/Origin/rate-limit (`429`), keep zero `.innerHTML`/`.outerHTML`/`insertAdjacentHTML`/`localStorage`/`sessionStorage`/inline `style=`, and refuse overwriting `.env` without `--force` (`409`).
 - **Never bulk-read `agent/src/regression.test.ts` (>10,500 lines):** read lines `1–150` for imports and the last ~80 lines to append new tests.

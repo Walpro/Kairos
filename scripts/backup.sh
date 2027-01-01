@@ -6,7 +6,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd -P )"
 PROJECT_DIR="$( cd "$SCRIPT_DIR/.." && pwd -P )"
-STATUS_FILE="$PROJECT_DIR/vault/.backup_status.json"
+VAULT_DIR="$PROJECT_DIR/vault"
+STATUS_FILE="$VAULT_DIR/.backup_status.json"
 TARGET_SCOPE="unknown"
 
 write_status() {
@@ -14,9 +15,9 @@ write_status() {
   local message="${2:-}"
   local ts
   ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-  mkdir -p "$PROJECT_DIR/vault"
+  mkdir -p "$VAULT_DIR"
   local tmp_file
-  tmp_file="$(mktemp "$PROJECT_DIR/vault/.backup_status.XXXXXX.tmp")"
+  tmp_file="$(mktemp "$VAULT_DIR/.backup_status.XXXXXX.tmp")"
   python3 - "$ts" "$status" "$TARGET_SCOPE" "$message" "$tmp_file" <<'PY'
 import json, sys
 ts, status, scope, message, out_path = sys.argv[1:6]
@@ -49,6 +50,15 @@ run_restic() {
 }
 
 source "$PROJECT_DIR/.env"
+
+RAW_VAULT="${VAULT_HOST_PATH:-./vault}"
+if [[ "$RAW_VAULT" == "~/"* ]]; then
+  RAW_VAULT="${HOME}/${RAW_VAULT#\~/}"
+elif [[ "$RAW_VAULT" != /* ]]; then
+  RAW_VAULT="$PROJECT_DIR/$RAW_VAULT"
+fi
+VAULT_DIR="$(realpath -m "$RAW_VAULT")"
+STATUS_FILE="$VAULT_DIR/.backup_status.json"
 
 if [ -z "${RESTIC_PASSWORD:-}" ]; then
   echo "ERROR: RESTIC_PASSWORD missing in .env. Skipping backup."
@@ -88,8 +98,12 @@ esac
 # Initialize repository if it doesn't exist
 run_restic snapshots >/dev/null 2>&1 || run_restic init
 
-# Collect backup targets (code repo without secrets/build artifacts/backups + SQLite state + optional CouchDB)
+# Collect backup targets (code repo without secrets/build artifacts/backups + external vault + SQLite state + optional CouchDB)
 BACKUP_TARGETS=("$PROJECT_DIR")
+if [[ "$VAULT_DIR" != "$PROJECT_DIR" && "$VAULT_DIR" != "$PROJECT_DIR/"* && -d "$VAULT_DIR" ]]; then
+  BACKUP_TARGETS+=("$VAULT_DIR")
+  EXTRA_EXCLUDES+=(--exclude "$VAULT_DIR/.env" --exclude "$VAULT_DIR/.backup_status.json")
+fi
 if [ -d "/var/lib/docker/volumes/kairos_kairos_state/_data" ]; then
   BACKUP_TARGETS+=("/var/lib/docker/volumes/kairos_kairos_state/_data")
 fi

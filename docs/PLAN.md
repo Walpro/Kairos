@@ -91,7 +91,7 @@ Google Gemini bundles Workspace Calendar/Gmail/Tasks inside one ecosystem. Kairo
 ---
 
 ## 3. Current Operational State (As of 2026-12-28)
-- **Wave 1 Core Engine (`S0`–`S8`) + 4 post-launch hardening passes (`H1`–`H4`)** are 100% shipped and live (`kairos-agent` healthy on `127.0.0.1:8787` and Tailscale `100.67.24.6:8787`). Post-`S8` passes added Telegram Markdown-to-HTML chunking, briefing symlink & `O_NONBLOCK` FIFO guards, uniform secret scrubbing, cron-draining graceful shutdown, and OSS launch files (CI, `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`).
+- **Wave 1 Core Engine (`S0`–`S8`) + 4 post-launch hardening passes (`H1`–`H4`)** are 100% shipped and live (`kairos-agent` healthy on `127.0.0.1:8787` and optional Tailscale `100.64.x.y:8787` via git-ignored `docker-compose.override.yml`). Post-`S8` passes added Telegram Markdown-to-HTML chunking, briefing symlink & `O_NONBLOCK` FIFO guards, uniform secret scrubbing, cron-draining graceful shutdown, and OSS launch files (CI, `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`).
 - Primary Google account remains intentionally disconnected (`GOOGLE_REFRESH_TOKEN` revoked; `gdrive:` rclone remote revoked).
 - **`CALENDAR_BACKEND=none`** is active in `.env`, cleanly disabling Google Calendar tools and silencing `invalid_grant`.
 - **`RESTIC_REPOSITORY=/home/ubuntu/backups/kairos-restic`** restores nightly encrypted backups (`local-only` scope until pointed at `sftp:` / `s3:` / `rclone:`).

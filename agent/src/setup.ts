@@ -3,13 +3,22 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as readline from 'readline/promises';
 import { stdin as processStdin, stdout as processStdout } from 'process';
+import { parseEveningCheckinTime } from './checkin';
 import { isMcpTokenConfigured } from './mcp';
 import type { CalendarBackendKind } from './providers/calendar';
+
+export interface StarterGoalInput {
+  title: string;
+  cadence?: 'daily' | 'weekdays' | '4/week' | '3/week' | '2/week' | 'weekly';
+  mvd?: string;
+}
 
 export interface SetupAnswers {
   telegramBotToken: string;
   allowedTelegramUserIds: string;
   timezone: string;
+  eveningCheckinTime?: string;
+  vaultHostPath?: string;
   llmChain: string;
   geminiApiKey: string;
   openaiBaseUrl: string;
@@ -30,6 +39,10 @@ export interface SetupOptions {
   projectDir: string;
   nonInteractive?: boolean;
   force?: boolean;
+  web?: boolean;
+  webPort?: number;
+  customGoalsMarkdown?: string;
+  inDocker?: boolean;
   answers?: Partial<SetupAnswers>;
   promptFn?: (question: string, defaultVal?: string) => Promise<string>;
   logFn?: (line: string) => void;
@@ -180,6 +193,123 @@ function validateTimezone(raw: string): string {
   return tz;
 }
 
+const CADENCE_META: Record<
+  NonNullable<StarterGoalInput['cadence']>,
+  { target: string; days: string; sprint: number; annual: number; unit: string }
+> = {
+  daily: { target: 'daily', days: 'daily', sprint: 80, annual: 320, unit: 'Days' },
+  weekdays: { target: '5/week', days: 'weekdays', sprint: 60, annual: 240, unit: 'Sessions' },
+  '4/week': { target: '4/week', days: 'mon,tue,thu,fri', sprint: 48, annual: 190, unit: 'Sessions' },
+  '3/week': { target: '3/week', days: 'tue,thu,sat', sprint: 36, annual: 145, unit: 'Sessions' },
+  '2/week': { target: '2/week', days: 'wed,sat', sprint: 24, annual: 96, unit: 'Sessions' },
+  weekly: { target: '1/week', days: 'sun', sprint: 12, annual: 48, unit: 'Reviews' },
+};
+
+function sanitizeGoalField(raw: string, maxLen: number): string {
+  let clean = String(raw ?? '')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\|/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  while (
+    clean.startsWith('#') ||
+    clean.startsWith('>') ||
+    clean.startsWith('- [ ]') ||
+    clean.startsWith('- [x]') ||
+    clean.startsWith('- ') ||
+    clean.startsWith('* ')
+  ) {
+    if (clean.startsWith('- [ ]') || clean.startsWith('- [x]')) {
+      clean = clean.slice(5).trim();
+    } else if (clean.startsWith('- ') || clean.startsWith('* ')) {
+      clean = clean.slice(2).trim();
+    } else {
+      clean = clean.slice(1).trim();
+    }
+  }
+  return clean.slice(0, maxLen).trim();
+}
+
+function makeGoalSlug(title: string, used: Set<string>): string {
+  const baseRaw = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 20)
+    .replace(/-+$/g, '');
+  const base = baseRaw || 'goal';
+  if (!used.has(base)) {
+    used.add(base);
+    return base;
+  }
+  for (let i = 2; i < 100; i++) {
+    const suffix = `-${i}`;
+    const candidate = `${base.slice(0, 20 - suffix.length)}${suffix}`;
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+  }
+  const fallback = `g-${used.size + 1}`;
+  used.add(fallback);
+  return fallback;
+}
+
+export function renderStarterGoalsMarkdown(input: {
+  vision?: string;
+  goals: StarterGoalInput[];
+}): string {
+  const validGoals: Array<{ title: string; cadence: NonNullable<StarterGoalInput['cadence']>; mvd: string }> = [];
+  for (const g of input.goals || []) {
+    if (validGoals.length >= 12) break;
+    const title = sanitizeGoalField(g?.title || '', 120);
+    if (!title) continue;
+    const rawCadence = String(g?.cadence || '3/week').trim().toLowerCase() as NonNullable<
+      StarterGoalInput['cadence']
+    >;
+    const cadence = Object.prototype.hasOwnProperty.call(CADENCE_META, rawCadence)
+      ? rawCadence
+      : '3/week';
+    const mvd = sanitizeGoalField(g?.mvd || '', 100);
+    validGoals.push({ title, cadence, mvd });
+  }
+
+  if (validGoals.length === 0) {
+    return BUILTIN_TEMPLATES['Goals.example.md'];
+  }
+
+  const vision = sanitizeGoalField(input.vision || '', 240);
+  const usedSlugs = new Set<string>();
+  const lines: string[] = [
+    '# Current Goals',
+    '',
+    '<!-- Edit anytime in Obsidian, Telegram, or the Kairos Check-In tab. -->',
+    '',
+  ];
+  if (vision) {
+    lines.push('## Vision', `- ${vision}`, '');
+  }
+  lines.push('## Keystone Habits (Leading Indicators)');
+  for (const g of validGoals) {
+    const slug = makeGoalSlug(g.title, usedSlugs);
+    const meta = CADENCE_META[g.cadence];
+    const parts = [
+      `[${slug}] ${g.title}`,
+      `target: ${meta.target}`,
+      `days: ${meta.days}`,
+      `sprint: ${meta.sprint}`,
+      `annual: ${meta.annual}`,
+      `unit: ${meta.unit}`,
+    ];
+    if (g.mvd) {
+      parts.push(`mvd: ${g.mvd}`);
+    }
+    lines.push(`- ${parts.join(' | ')}`);
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
 export function validateSetupAnswers(raw: SetupAnswers): SetupAnswers {
   const calendarBackend = String(raw.calendarBackend || 'none').trim().toLowerCase() as CalendarBackendKind;
   if (!ALLOWED_BACKENDS.has(calendarBackend)) {
@@ -188,6 +318,19 @@ export function validateSetupAnswers(raw: SetupAnswers): SetupAnswers {
 
   const allowedTelegramUserIds = normalizeAllowedUserIds(raw.allowedTelegramUserIds || '');
   const timezone = validateTimezone(raw.timezone || 'Europe/Berlin');
+
+  const rawEveningTime = String(raw.eveningCheckinTime ?? '21:00').trim() || '21:00';
+  const parsedEvening = parseEveningCheckinTime(rawEveningTime);
+  if (parsedEvening.invalidReason) {
+    throw new Error(parsedEvening.invalidReason);
+  }
+  const eveningCheckinTime = parsedEvening.timeHm ?? 'off';
+
+  const rawVaultPath = (raw.vaultHostPath ?? './vault').trim() || './vault';
+  if (/[\x00-\x1f\x7f]/.test(rawVaultPath)) {
+    throw new Error('Invalid control character in VAULT_HOST_PATH');
+  }
+  const vaultHostPath = sanitizeEnvValue('VAULT_HOST_PATH', rawVaultPath);
 
   const mcpAuthToken = (raw.mcpAuthToken || '').trim();
   if (raw.enableMcp && !isMcpTokenConfigured(mcpAuthToken)) {
@@ -201,6 +344,8 @@ export function validateSetupAnswers(raw: SetupAnswers): SetupAnswers {
     telegramBotToken: sanitizeEnvValue('TELEGRAM_BOT_TOKEN', (raw.telegramBotToken || '').trim()),
     allowedTelegramUserIds: sanitizeEnvValue('ALLOWED_TELEGRAM_USER_IDS', allowedTelegramUserIds),
     timezone: sanitizeEnvValue('TIMEZONE', timezone),
+    eveningCheckinTime: sanitizeEnvValue('EVENING_CHECKIN_TIME', eveningCheckinTime),
+    vaultHostPath,
     llmChain: sanitizeEnvValue('LLM_CHAIN', (raw.llmChain || '').trim()),
     geminiApiKey: sanitizeEnvValue('GEMINI_API_KEY', (raw.geminiApiKey || '').trim()),
     openaiBaseUrl: sanitizeEnvValue(
@@ -236,7 +381,8 @@ export function renderEnvFileContent(answers: SetupAnswers): string {
     formatEnvAssignment('TELEGRAM_BOT_TOKEN', answers.telegramBotToken),
     formatEnvAssignment('ALLOWED_TELEGRAM_USER_IDS', answers.allowedTelegramUserIds),
     formatEnvAssignment('TIMEZONE', answers.timezone),
-    formatEnvAssignment('EVENING_CHECKIN_TIME', '21:00'),
+    formatEnvAssignment('EVENING_CHECKIN_TIME', answers.eveningCheckinTime || '21:00'),
+    formatEnvAssignment('VAULT_HOST_PATH', answers.vaultHostPath || './vault'),
     '',
     '# Multi-Model Router (optional; overrides GEMINI_MODEL/GEMINI_FALLBACK_MODELS when set)',
     formatEnvAssignment('LLM_CHAIN', answers.llmChain),
@@ -383,11 +529,50 @@ function readTemplateContent(projectDir: string, sourceName: string): string {
   return BUILTIN_TEMPLATES[sourceName];
 }
 
-export function seedVaultTemplates(projectDir: string): {
+export function seedVaultTemplates(
+  projectDir: string,
+  opts?: {
+    vaultHostPath?: string;
+    customGoalsMarkdown?: string;
+    inDocker?: boolean;
+  }
+): {
   createdVaultFiles: string[];
   preservedVaultFiles: string[];
 } {
-  const vaultDir = path.join(projectDir, 'vault');
+  const rawVaultPath = (opts?.vaultHostPath || './vault').trim() || './vault';
+  const isDefaultRelative =
+    rawVaultPath === './vault' || rawVaultPath === 'vault' || rawVaultPath === './vault/';
+
+  // When running setup inside a container where only projectDir is mounted,
+  // defer external host vault seeding to the host launcher script via .kairos_seed_goals.md.
+  if (opts?.inDocker && !isDefaultRelative) {
+    if (opts.customGoalsMarkdown) {
+      const seedPath = path.join(projectDir, '.kairos_seed_goals.md');
+      assertNotSymlink(seedPath, '.kairos_seed_goals.md');
+      const fd = fs.openSync(
+        seedPath,
+        fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_WRONLY,
+        0o600
+      );
+      try {
+        fs.writeFileSync(fd, opts.customGoalsMarkdown, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    return { createdVaultFiles: [], preservedVaultFiles: [] };
+  }
+
+  const defaultVaultDir = path.join(projectDir, 'vault');
+  const vaultDir = isDefaultRelative
+    ? defaultVaultDir
+    : path.isAbsolute(rawVaultPath)
+      ? rawVaultPath
+      : path.resolve(projectDir, rawVaultPath);
+  const labelPrefix = vaultDir === defaultVaultDir ? 'vault' : vaultDir;
+
   assertNotSymlink(vaultDir, 'vault/');
   if (!fs.existsSync(vaultDir)) {
     fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
@@ -403,14 +588,18 @@ export function seedVaultTemplates(projectDir: string): {
 
   for (const mapping of VAULT_TEMPLATE_TARGETS) {
     const destPath = path.join(vaultDir, mapping.destRel);
-    assertNotSymlink(destPath, `vault/${mapping.destRel}`);
+    const label = `${labelPrefix}/${mapping.destRel}`;
+    assertNotSymlink(destPath, label);
 
     if (fs.existsSync(destPath)) {
-      preservedVaultFiles.push(`vault/${mapping.destRel}`);
+      preservedVaultFiles.push(label);
       continue;
     }
 
-    const content = readTemplateContent(projectDir, mapping.sourceName);
+    const content =
+      mapping.sourceName === 'Goals.example.md' && opts?.customGoalsMarkdown
+        ? opts.customGoalsMarkdown
+        : readTemplateContent(projectDir, mapping.sourceName);
     let fd: number;
     try {
       fd = fs.openSync(
@@ -420,7 +609,7 @@ export function seedVaultTemplates(projectDir: string): {
       );
     } catch (err: any) {
       if (err?.code === 'EEXIST') {
-        preservedVaultFiles.push(`vault/${mapping.destRel}`);
+        preservedVaultFiles.push(label);
         continue;
       }
       throw err;
@@ -432,7 +621,7 @@ export function seedVaultTemplates(projectDir: string): {
     } finally {
       fs.closeSync(fd);
     }
-    createdVaultFiles.push(`vault/${mapping.destRel}`);
+    createdVaultFiles.push(label);
   }
 
   return { createdVaultFiles, preservedVaultFiles };
@@ -445,6 +634,9 @@ export function parseSetupCliArgs(argv: string[]): {
   let projectDir = process.cwd();
   let nonInteractive = false;
   let force = false;
+  let web = false;
+  let webPort: number | undefined;
+  let inDocker = process.env.KAIROS_SETUP_IN_DOCKER === '1';
   let showHelp = false;
   const answers: Partial<SetupAnswers> = {};
 
@@ -476,6 +668,31 @@ export function parseSetupCliArgs(argv: string[]): {
       case '--force':
         force = true;
         break;
+      case '--web':
+        web = true;
+        break;
+      case '--web-port': {
+        const r = readVal(i, flag, inlineVal);
+        const parsed = Number(r.val);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+          throw new Error(`Invalid --web-port "${r.val}" (expected integer 0..65535)`);
+        }
+        webPort = parsed;
+        i = r.nextIdx;
+        break;
+      }
+      case '--vault-path': {
+        const r = readVal(i, flag, inlineVal);
+        answers.vaultHostPath = r.val;
+        i = r.nextIdx;
+        break;
+      }
+      case '--evening-checkin': {
+        const r = readVal(i, flag, inlineVal);
+        answers.eveningCheckinTime = r.val;
+        i = r.nextIdx;
+        break;
+      }
       case '--enable-mcp':
         answers.enableMcp = true;
         break;
@@ -582,7 +799,7 @@ export function parseSetupCliArgs(argv: string[]): {
   }
 
   return {
-    options: { projectDir, nonInteractive, force, answers },
+    options: { projectDir, nonInteractive, force, web, webPort, inDocker, answers },
     showHelp,
   };
 }
@@ -693,6 +910,8 @@ export async function runKairosSetup(options: SetupOptions): Promise<SetupResult
       telegramBotToken,
       allowedTelegramUserIds,
       timezone,
+      eveningCheckinTime: provided.eveningCheckinTime,
+      vaultHostPath: provided.vaultHostPath,
       llmChain,
       geminiApiKey,
       openaiBaseUrl,
@@ -715,7 +934,11 @@ export async function runKairosSetup(options: SetupOptions): Promise<SetupResult
       envContent,
       Boolean(options.force)
     );
-    const { createdVaultFiles, preservedVaultFiles } = seedVaultTemplates(options.projectDir);
+    const { createdVaultFiles, preservedVaultFiles } = seedVaultTemplates(options.projectDir, {
+      vaultHostPath: validated.vaultHostPath,
+      customGoalsMarkdown: options.customGoalsMarkdown,
+      inDocker: options.inDocker,
+    });
 
     const secretStatus = (val: string, key: string) =>
       autoGeneratedSecrets.includes(key)
@@ -783,6 +1006,10 @@ Options:
   --caldav-password <pw>    CalDAV password
   --enable-mcp              Enable MCP server (auto-generates 48-hex token if omitted)
   --mcp-token <token>       Explicit MCP Bearer token (min 16 chars)
+  --vault-path <path>       Host path to Markdown/Obsidian vault (default: ./vault)
+  --evening-checkin <HH:MM> Evening check-in time in TIMEZONE or "off" (default: 21:00)
+  --web                     Launch the guided browser setup wizard on 127.0.0.1
+  --web-port <port>         Port for --web setup wizard (default: 8787)
   --restic-repo <repo>      Restic repository path/URL
   --help, -h                Show this help
 `);
@@ -795,10 +1022,26 @@ if (require.main === module) {
       printHelp();
       process.exit(0);
     }
-    runKairosSetup(options).catch((err: any) => {
-      console.error(`Setup failed: ${err?.message || String(err)}`);
-      process.exit(1);
-    });
+    if (options.web) {
+      import('./setupWizard')
+        .then(({ runSetupWizardServer }) =>
+          runSetupWizardServer({
+            projectDir: options.projectDir,
+            port: options.webPort ?? 8787,
+            force: options.force,
+            inDocker: options.inDocker,
+          })
+        )
+        .catch((err: any) => {
+          console.error(`Setup wizard failed: ${err?.message || String(err)}`);
+          process.exit(1);
+        });
+    } else {
+      runKairosSetup(options).catch((err: any) => {
+        console.error(`Setup failed: ${err?.message || String(err)}`);
+        process.exit(1);
+      });
+    }
   } catch (err: any) {
     console.error(`Setup argument error: ${err?.message || String(err)}`);
     process.exit(1);

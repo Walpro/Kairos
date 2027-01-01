@@ -11,3 +11,7 @@ vault/
 
 # Mac
 .DS_Store
+
+# Local Docker Compose overrides & transient setup seeds
+docker-compose.override.yml
+.kairos_seed_goals.md

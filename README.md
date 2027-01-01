@@ -35,47 +35,57 @@ Kairos is a self-hosted, single-container personal chief of staff that keeps you
 
 ---
 
-## 5-Minute Quickstart
+## 5-Minute Quickstart (No CLI Needed)
 
 ### Prerequisites
-- Docker Engine with Compose v2 (`docker compose`)
-- A Telegram bot token from [@BotFather](https://t.me/BotFather) and your numeric Telegram user ID
-- Any LLM credential (`GEMINI_API_KEY`, `OPENAI_API_KEY` / OpenRouter, or a local `ollama:<model>`)
+- **Docker Desktop** (Mac / Windows) or **Docker Engine with Compose v2** (Linux)
+- A **Telegram** account (optional — you can also run Kairos purely in your browser)
+- Any **AI API key** (Google Gemini free starter key, OpenAI, OpenRouter, or local Ollama)
 
-### 1. Clone & run setup
+### 1. Download Kairos & double-click to launch
+Download (or clone) this repo, then launch it:
+- **macOS:** Double-click **`Start Kairos.command`**
+- **Windows:** Double-click **`Start Kairos.bat`**
+- **Linux:** Run **`./start.sh`** (or `npm start`)
+
+On first run, Kairos opens a **Guided 3-Step Setup Wizard** right in your browser (`http://127.0.0.1:8787`):
+1. **Connect Your AI** — Pick Gemini, OpenAI, OpenRouter, or Local Ollama, paste your key, and click **Test AI Connection**.
+2. **Connect Telegram** *(optional)* — Follow the inline links to `@BotFather` and `@userinfobot`, click **Verify Bot**, and lock the bot to your numeric Telegram ID.
+3. **Vault & 2027 Goals** — Create a fresh Obsidian-ready `./vault` or point Kairos at your existing Obsidian folder (`VAULT_HOST_PATH`), add your 2027 goals, and click **Finish & Start Kairos**.
+
+### 2. Start using Kairos
+- **Telegram:** Click **Open Telegram Bot**, tap **Start**, then send **`/checkin`** to try your 2027 daily checklist (or `/status` anytime).
+- **Web App / Control Panel:** Click **Open Kairos Web App** — your browser signs in automatically to the **installable PWA Companion** (**Chat**, **Dropzone & 1-Tap Approvals**, **Morning Briefing**, **Check-In**, **Trust Timeline**, and **Settings**).
+
+<details>
+<summary><strong>Advanced: Headless CLI / Remote Server / Tailscale</strong></summary>
+
+For headless servers without a browser, use the CLI wizard:
 ```bash
-git clone https://github.com/kairos-os/kairos.git
+git clone <YOUR_REPO_URL>
 cd kairos
-npm run setup
-# or directly without host Node.js (runs inside Docker with --network=none):
-./scripts/setup.sh
-```
-
-`setup` creates:
-- `.env` with strict **`0600`** permissions (auto-generating a 64-hex `RESTIC_PASSWORD` and optional 48-hex `MCP_AUTH_TOKEN`, never overwriting an existing `.env` without `--force`)
-- Starter Markdown notes in `vault/` copied from `vault.example/` (`SOUL.md`, `USER.md`, `Inbox.md`, `09-Goals/Goals.md`), always preserving existing personal files untouched
-
-For headless/automated runs:
-```bash
 ./scripts/setup.sh --non-interactive \
   --bot-token "<TOKEN>" \
   --allowed-users "123456789" \
   --timezone "Europe/Berlin" \
+  --vault-path "/path/to/your/obsidian-vault" \
   --llm-chain "ollama:qwen2.5:3b-instruct-q4_K_M@core" \
   --enable-mcp
 ```
+Or re-open the guided browser wizard anytime with `./start.sh --setup` (or `npm run setup:web`).
 
-### 2. Review `docker-compose.yml` port bindings
-Kairos publishes ports **only** on `127.0.0.1` (localhost) and an optional Tailscale IP (`100.x.y.z`) — **never `0.0.0.0`**. Before starting on a new host, replace the sample `100.x.y.z` binding with your own Tailscale IP or remove the secondary `100.x.y.z` lines if you only need `127.0.0.1`.
-
-### 3. Boot & verify
-```bash
-docker compose up -d kairos-agent
+**Publishing ports on Tailscale (`100.64.0.0/10`):** `docker-compose.yml` binds strictly to `127.0.0.1` by default (never `0.0.0.0`) so it works out of the box on any machine. To also expose Kairos on your own Tailscale IP, create a git-ignored `docker-compose.override.yml`:
+```yaml
+services:
+  kairos-agent:
+    ports:
+      - "100.x.y.z:8787:8787"
 ```
-Open your Telegram bot, send `/start`, then send `/status` to verify model chain, calendar backend, IMAP dropbox, MCP server, backup scope, and dogfood telemetry.
+Then run `docker compose up -d kairos-agent`.
 
-### 4. Open the Control Panel & Installable PWA Companion
-When `MCP_AUTH_TOKEN` (16+ chars; 32+ chars enables writable encrypted runtime settings) is configured, open `http://127.0.0.1:8787` (or `http://<your-tailscale-ip>:8787`) in your browser to use the **installable PWA Companion** (**Chat**, **Dropzone & 1-Tap Approvals**, **Morning Briefing**, and **Trust Timeline**) alongside the **Settings** connection wizard — connect, test, benchmark, and hot-swap AI models, CalDAV/`.ics`/Google calendars, read-only IMAP dropboxes, and copy your Desktop `/mcp` config without editing `.env` or restarting Docker. Telegram is completely optional: Kairos operates standalone through the PWA, Apple Shortcuts, and `/mcp`.
+**Separating personal data from Git:** Your `.env`, `docker-compose.override.yml`, and default `./vault` are all git-ignored. Point `VAULT_HOST_PATH` in `.env` at any folder outside the repo (for example `/home/you/obsidian-vault`) for complete physical separation.
+
+</details>
 
 ---
 
